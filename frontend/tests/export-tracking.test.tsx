@@ -94,10 +94,13 @@ describe("Export Excel configuré", () => {
     await userEvent.selectOptions(within(dialog).getByLabelText("Année"), "2026");
     expect(within(dialog).getByText("Du 01 janv. 2026 au 31 mars 2026")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("radio", { name: /Activités de la période/ }));
+    // Mise en page : classeur de suivi de l'équipe par défaut, feuille Direction au choix.
+    expect(within(dialog).getByRole("radio", { name: /Classeur de suivi/ })).toBeChecked();
+    await userEvent.click(within(dialog).getByRole("radio", { name: /Feuille Direction/ }));
     await userEvent.click(download);
 
     await waitFor(() => expect(posted(spy)).toEqual({
-      projects: [2, 3], period: { kind: "quarter", year: 2026, quarter: 1 }, mode: "period",
+      projects: [2, 3], period: { kind: "quarter", year: 2026, quarter: 1 }, mode: "period", layout: "direction",
     }));
     await waitFor(() => expect(click).toHaveBeenCalled());
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

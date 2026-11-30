@@ -20,39 +20,95 @@ export interface TrackingAlert {
   severity: string | null;
   severity_label: string;
   text: string;
+  /** Registre des alertes (classeur v2) : décision / action attendue, responsable, dates, état. */
+  expected?: string;
+  decision_owner?: string;
+  reported_on?: string | null;
+  resolved_on?: string | null;
+  state?: "open" | "resolved";
+  state_label?: string;
+  days_open?: number | null;
 }
+
+/** Santé d'une ligne (colonne « Santé » du portefeuille). */
+export type HealthKey = "done" | "on_track" | "soon" | "blocked" | "late" | "suspended" | "cancelled";
+/** Statut d'une action à mener (onglet « Actions »). */
+export type ActionStatusKey = "done" | "planned" | "soon" | "late" | "unplanned";
+
+export interface TrackingAction {
+  id: number | null;
+  text: string;
+  start?: string | null;
+  due: string | null;
+  status: string;
+  late: boolean;
+  /** Échéance retenue : saisie, sinon fin prévue du projet / de la tâche (`due_inherited`). */
+  due_effective?: string | null;
+  due_inherited?: boolean;
+  days_left?: number | null;
+  action_status?: ActionStatusKey;
+  action_status_label?: string;
+  week?: string;
+  control?: string;
+}
+
+export interface Person { name: string; user_id: number | null }
 
 export interface TrackingRow {
   id: string;
   kind: "project" | "task";
   pk: number;
+  /** Réf. du portefeuille (« P01 ») ; « P-12 » quand aucune référence n'est saisie. */
+  ref: string;
+  ref_is_code?: boolean;
+  type_label?: string;
   workspace: Ref;
   project: Ref;
   title: string;
   companies: string[];
-  owners: { name: string; user_id: number | null }[];
+  owners: Person[];
+  participants: Person[];
   contacts: string[];
+  comment?: string;
   progress: number;
   status: string;
   status_label: string;
   status_key: StatusKey;
   sheet_status: string;
+  portfolio_status: string;
+  health: HealthKey;
+  health_label: string;
+  /** Contrôles de cohérence en échec ; `control` = le premier, « OK » sinon. */
+  checks: string[];
+  control: string;
   start: string | null;
   end: string | null;
   late: boolean;
   days_late: number;
+  days_left?: number | null;
   due_soon: boolean;
   stale: boolean;
   done: { text: string; date: string | null; source: string; id?: number }[];
   done_count: number;
-  next: { id: number; text: string; due: string | null; status: string; late: boolean }[];
+  next: TrackingAction[];
   next_count: number;
+  next_due?: string | null;
+  actions_done: number;
+  actions_open: number;
+  actions_late: number;
+  actions_soon?: number;
+  actions_unplanned?: number;
   alerts: TrackingAlert[];
+  alerts_resolved: TrackingAlert[];
+  alerts_resolved_count: number;
+  main_alert?: string;
   blocked: boolean;
   pending_decisions: number;
   updated_at: string | null;
   /** Heures saisies dans les timesheets (projet : tâches et activités ; activité : sous-tâches comprises). */
   logged_hours: number;
+  /** Heures saisies sur la période (filtres Du / Au, sinon 30 derniers jours). */
+  period_hours?: number;
   last_logged_at: string | null;
   url: string;
 }
@@ -70,6 +126,66 @@ export interface TrackingKpis {
   tasks_open: number;
   tasks_late: number;
   activities_total: number;
+  items_total: number;
+  items_active: number;
+  items_active_zero: number;
+  items_done: number;
+  items_suspended: number;
+  items_progress_avg: number;
+  health_late: number;
+  health_blocked: number;
+  actions_done: number;
+  actions_open: number;
+  actions_unplanned: number;
+  actions_late: number;
+  actions_soon: number;
+  alerts_open: number;
+  alerts_resolved: number;
+  checks_failed: number;
+  hours_rows: number;
+}
+
+export interface EntityLine {
+  label: string; projects: number; tasks: number; active: number; done: number; progress_avg: number;
+  actions_open: number; actions_late: number; alerts_open: number; hours: number; late: number; blocked: number;
+  total?: boolean;
+}
+
+export interface PersonLoad {
+  key: string; name: string; user_id: number | null; carried: number; carried_active: number; participations: number;
+  actions_open: number; actions_late: number; alerts_open: number; hours: number; occupation: number | null;
+}
+
+export interface UpcomingAction {
+  due: string; days_left: number | null; ref: string; row_id: string; title: string; action: string; task_id: number | null;
+  owner: string; status: ActionStatusKey; status_label: string; inherited: boolean;
+}
+
+export interface AttentionLine {
+  row_id: string; ref: string; title: string; companies: string[]; progress: number; health: HealthKey; health_label: string; reason: string;
+}
+
+/** Saisies de temps de la période (onglets « Suivi quotidien » / « Analyse temps » du classeur). */
+export interface TimeSummary {
+  period: { start: string; end: string };
+  capacity_week: number;
+  capacity_day: number;
+  working_days: number;
+  hours_total: number;
+  hours_outside: number;
+  entries: number;
+  drafts: number;
+  last_entry: string | null;
+  expected: number;
+  missing_days: number;
+  completion: number | null;
+  hours_per_day: number | null;
+  weeks: { key: string; label: string }[];
+  people: {
+    user_id: number; name: string; hours: number; entries: number; drafts: number; days_missing: number; days_partial: number;
+    occupation: number | null; last_entry: string | null; weeks: Record<string, number>;
+  }[];
+  daily: { date: string; weekday: string; workday: boolean; elapsed: boolean; hours: Record<string, number> }[];
 }
 
 export interface ChartPoint { key?: string; label: string; value: number }
@@ -86,25 +202,34 @@ export interface TrackingBoard {
     deadlines: ChartPoint[];
     workload: { label: string; projects: number; tasks: number }[];
     alerts: ChartPoint[];
+    by_health: ChartPoint[];
   };
+  entities: EntityLine[];
+  people: PersonLoad[];
+  upcoming: UpcomingAction[];
+  attention: AttentionLine[];
+  time: TimeSummary;
   options: {
     companies: string[];
     owners: Choice[];
     projects: Choice[];
     workspaces: Choice[];
     statuses: Choice[];
+    health: Choice[];
     alerts: Choice[];
   };
   /** Filtres actifs, formulés par Django (repris tels quels dans les exports). */
   filters: string[];
   scope: { label: string; restricted: boolean };
   can_import: boolean;
+  /** Droit de lever / rouvrir les alertes du registre (``project.edit``). */
+  can_resolve: boolean;
   generated_at: string;
 }
 
 /** Filtres de l'écran : mêmes noms que les paramètres de l'API et des exports. */
 export const FILTER_KEYS = [
-  "q", "section", "workspace", "company", "project", "owner", "status", "from", "to", "late", "alert", "progress_min", "progress_max",
+  "q", "section", "workspace", "company", "project", "owner", "status", "health", "from", "to", "late", "alert", "progress_min", "progress_max",
 ] as const;
 export type FilterKey = (typeof FILTER_KEYS)[number];
 export type TrackingFilters = Partial<Record<FilterKey, string>>;
@@ -119,12 +244,15 @@ export function filtersFrom(search: URLSearchParams): TrackingFilters {
 }
 
 export type ExportVariant = "direction" | "weekly" | "monthly";
+/** Mise en page Excel : classeur de l'équipe (défaut) ou feuille « PROJET » historique de la Direction. */
+export type ExportLayout = "suivi" | "direction";
 
 /** Lien d'export : les filtres actifs sont transmis, le périmètre reste calculé par Django. */
-export function trackingExportUrl(filters: TrackingFilters = {}, fmt: "xlsx" | "pdf" = "xlsx", variant?: ExportVariant): string {
+export function trackingExportUrl(filters: TrackingFilters = {}, fmt: "xlsx" | "pdf" = "xlsx", variant?: ExportVariant, layout?: ExportLayout): string {
   const query = new URLSearchParams();
   query.set("fmt", fmt);
   if (variant) query.set("variant", variant);
+  if (layout && fmt === "xlsx") query.set("layout", layout);
   FILTER_KEYS.forEach((key) => {
     const value = filters[key];
     if (value) query.set(key, value);
@@ -160,7 +288,7 @@ export type ExportPeriod =
   | { kind: "quarter"; year: number; quarter: number }
   | { kind: "year"; year: number }
   | { kind: "custom"; start: string; end: string };
-export interface SelectionExport { projects: number[]; period: ExportPeriod; mode: ExportMode }
+export interface SelectionExport { projects: number[]; period: ExportPeriod; mode: ExportMode; layout?: ExportLayout }
 
 /** Projets cochables : le périmètre (RBAC, projets visibles) et l'activité sont calculés par Django. */
 export function useExportProjects(workspaceId: number | undefined, enabled: boolean, range?: { start: string; end: string }) {
@@ -213,6 +341,17 @@ export function useTrackingBoard(filters: TrackingFilters) {
     queryKey: [...KEY, "board", filters],
     queryFn: ({ signal }) => api<TrackingBoard>("tracking/board/", { signal, params: filters }),
     placeholderData: keepPreviousData,
+  });
+}
+
+/** Lever / rouvrir une alerte du registre ; le suivi (et les fiches) est rechargé. */
+export function useResolveAlert() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ type, id, action }: { type: TrackingAlert["type"]; id: number; action: "resolve" | "reopen" }) =>
+      api<{ id: number; type: string; state: "open" | "resolved"; state_label: string; resolved_on: string | null }>(
+        `tracking/alerts/${type}/${id}/`, { method: "POST", body: { action } }),
+    onSuccess: () => { void client.invalidateQueries({ queryKey: KEY }); },
   });
 }
 
@@ -269,6 +408,9 @@ export interface ImportStats {
   unresolved_people: number;
   ambiguities: number;
   warnings: number;
+  participants?: number;
+  actions_completed?: number;
+  alerts_resolved?: number;
 }
 
 export interface ImportSummary {
@@ -312,6 +454,10 @@ export interface AnalysisRow {
   title: string;
   companies: string[];
   owners: string[];
+  /** Classeur v2 : référence, participants et commentaire de la ligne du portefeuille. */
+  ref?: string;
+  participants?: string[];
+  comment?: string;
   contacts: string[];
   done: { id: string; text: string }[];
   next: AnalysisItem[];
@@ -343,6 +489,9 @@ export interface Ambiguity {
 
 export interface ImportAnalysis {
   analyzed_at: string;
+  /** « portfolio » : classeur v2 (Portefeuille, Actions, Alertes) ; « direction » : feuille historique. */
+  format?: "portfolio" | "direction";
+  sources?: Partial<Record<"portfolio" | "actions" | "alerts", { sheet: string; header_row: number; rows: number }>>;
   sections: { kind: "projects" | "tasks"; sheet: string; title: string; header_row: number; first_row: number | null; last_row: number | null; rows: number }[];
   rows: AnalysisRow[];
   companies: { key: string; name: string; rows: string[]; ambiguous: boolean; match: { id: number; name: string; kind: string } | null; default: { action: "link" | "create"; label_id: number | null } }[];

@@ -150,7 +150,10 @@ function AnalysisStep({ analysis }: { analysis: ImportAnalysis }) {
         <Stat label="Avertissements" value={stats.warnings} />
       </StatGrid>
 
-      <Section title="Blocs détectés" count={analysis.sections.length} description="Les deux sections du classeur sont repérées automatiquement à partir de leurs en-têtes.">
+      <Section title="Blocs détectés" count={analysis.sections.length}
+        description={analysis.format === "portfolio"
+          ? `Classeur de suivi (v2) : onglet ${analysis.sources?.portfolio?.sheet ?? "Portefeuille"}${analysis.sources?.actions ? `, ${analysis.sources.actions.rows} action(s) de l'onglet ${analysis.sources.actions.sheet}` : ""}${analysis.sources?.alerts ? `, ${analysis.sources.alerts.rows} alerte(s) de l'onglet ${analysis.sources.alerts.sheet}` : ""}. Colonnes calculées ignorées : DevFlow les recalcule.`
+          : "Les deux sections du classeur sont repérées automatiquement à partir de leurs en-têtes."}>
         {analysis.sections.length === 0 ? <EmptyLine>Aucun bloc reconnu dans ce classeur.</EmptyLine> : (
           <Table caption="Blocs détectés dans le classeur" head={["Bloc", "Feuille", "Titre", "En-tête", "Lignes de données", "Nombre"]}>
             {analysis.sections.map((s) => (
@@ -197,7 +200,10 @@ function PreviewRow({ row }: { row: AnalysisRow }) {
         <Td className="tabular-nums">{row.row}</Td>
         <Td className="break-words">{row.companies.join(", ") || "—"}</Td>
         <Td className="max-w-[18rem] break-words font-medium">{row.title || "(sans intitulé)"}</Td>
-        <Td className="break-words">{row.owners.join(", ") || "—"}</Td>
+        <Td className="break-words">
+          {row.ref && <span className="mr-1 font-semibold">{row.ref}</span>}{row.owners.join(", ") || "—"}
+          {row.participants && row.participants.length > 0 && <span className="block text-xs text-muted-foreground">+ {row.participants.join(", ")}</span>}
+        </Td>
         <Td className="break-words">{row.contacts.join(", ") || "—"}</Td>
         <Td className="whitespace-nowrap">{row.start ? formatDate(row.start) : "—"}</Td>
         <Td className="whitespace-nowrap">{row.end ? formatDate(row.end) : "—"}</Td>
