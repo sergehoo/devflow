@@ -15,14 +15,37 @@ import { ME, mockApi, renderPage } from "./utils";
 // Données de test (fictives)
 // ---------------------------------------------------------------------------
 const ROW: TrackingRow = {
-  id: "project-7", kind: "project", pk: 7, workspace: { id: 1, name: "Alpha" }, project: { id: 7, name: "Portail Fournisseurs" },
-  title: "Portail Fournisseurs", companies: ["ACME"], owners: [{ name: "Awa Koné", user_id: 4 }], contacts: ["Direction achats"],
-  progress: 40, status: "IN_PROGRESS", status_label: "En cours", status_key: "en_cours", sheet_status: "En cours",
-  start: "2026-01-05", end: "2026-03-31", late: true, days_late: 12, due_soon: false, stale: false,
+  id: "project-7", kind: "project", pk: 7, ref: "P01", ref_is_code: true, type_label: "Projet",
+  workspace: { id: 1, name: "Alpha" }, project: { id: 7, name: "Portail Fournisseurs" },
+  title: "Portail Fournisseurs", companies: ["ACME"], owners: [{ name: "Awa Koné", user_id: 4 }],
+  participants: [{ name: "Bintou Diallo", user_id: 8 }], contacts: ["Direction achats"], comment: "Point hebdo le lundi",
+  progress: 40, status: "IN_PROGRESS", status_label: "En cours", status_key: "en_cours", sheet_status: "En cours", portfolio_status: "En cours",
+  health: "late", health_label: "En retard", checks: ["Un seul porteur attendu"], control: "Un seul porteur attendu",
+  start: "2026-01-05", end: "2026-03-31", late: true, days_late: 12, days_left: null, due_soon: false, stale: false,
   done: [{ text: "Cadrage validé", date: "2026-01-20", source: "log" }], done_count: 1,
-  next: [{ id: 31, text: "Recette des écrans", due: "2026-04-10", status: "TODO", late: false }], next_count: 1,
-  alerts: [{ id: 9, type: "risk", kind: "BLOCKER", kind_label: "Blocage", severity: "HIGH", severity_label: "Élevé", text: "En attente du capteur" }],
-  blocked: true, pending_decisions: 0, updated_at: "2026-04-01T10:00:00Z", logged_hours: 12.5, last_logged_at: "2026-04-02T09:00:00Z", url: "/projects/7",
+  next: [{
+    id: 31, text: "Recette des écrans", start: "2026-04-01", due: "2026-04-10", status: "TODO", late: false, due_effective: "2026-04-10",
+    due_inherited: false, days_left: -2, action_status: "late", action_status_label: "En retard", week: "S15", control: "OK",
+  }], next_count: 1, next_due: "2026-04-10",
+  actions_done: 1, actions_open: 1, actions_late: 1, actions_soon: 0, actions_unplanned: 0,
+  alerts: [{
+    id: 9, type: "risk", kind: "BLOCKER", kind_label: "Blocage", severity: "HIGH", severity_label: "Élevé", text: "En attente du capteur",
+    expected: "Valider le bon de commande", decision_owner: "Achats", reported_on: "2026-03-20", resolved_on: null, state: "open", state_label: "Ouverte", days_open: 23,
+  }],
+  alerts_resolved: [{
+    id: 10, type: "risk", kind: "RISK", kind_label: "Risque", severity: "MEDIUM", severity_label: "Moyen", text: "Serveur indisponible",
+    expected: "", decision_owner: "DSI", reported_on: "2026-03-01", resolved_on: "2026-03-05", state: "resolved", state_label: "Levée", days_open: 4,
+  }],
+  alerts_resolved_count: 1, main_alert: "En attente du capteur",
+  blocked: true, pending_decisions: 0, updated_at: "2026-04-01T10:00:00Z", logged_hours: 12.5, period_hours: 6, last_logged_at: "2026-04-02T09:00:00Z", url: "/projects/7",
+};
+
+const TIME: TrackingBoard["time"] = {
+  period: { start: "2026-03-14", end: "2026-04-12" }, capacity_week: 40, capacity_day: 8, working_days: 20, hours_total: 96, hours_outside: 6,
+  entries: 14, drafts: 2, last_entry: "2026-04-10", expected: 40, missing_days: 7, completion: 0.825, hours_per_day: 2.4,
+  weeks: [{ key: "2026-W15", label: "S15 2026" }],
+  people: [{ user_id: 4, name: "Awa Koné", hours: 60, entries: 9, drafts: 2, days_missing: 3, days_partial: 1, occupation: 0.375, last_entry: "2026-04-10", weeks: { "2026-W15": 32 } }],
+  daily: [{ date: "2026-04-10", weekday: "Ven", workday: true, elapsed: true, hours: { "4": 0 } }],
 };
 
 const BOARD: TrackingBoard = {
@@ -30,19 +53,32 @@ const BOARD: TrackingBoard = {
   kpis: {
     projects_total: 3, projects_active: 2, projects_done: 1, projects_suspended: 0, projects_late: 1, due_soon: 1, progress_avg: 55,
     projects_blocked: 1, pending_decisions: 2, tasks_open: 6, tasks_late: 1, activities_total: 4,
+    items_total: 7, items_active: 5, items_active_zero: 2, items_done: 1, items_suspended: 1, items_progress_avg: 36, health_late: 3,
+    health_blocked: 2, actions_done: 51, actions_open: 37, actions_unplanned: 9, actions_late: 17, actions_soon: 7, alerts_open: 12,
+    alerts_resolved: 4, checks_failed: 2, hours_rows: 90,
   },
   charts: {
     by_company: [{ label: "ACME", value: 2 }], by_status: [{ key: "en_cours", label: "En cours", value: 2 }],
     progress: [{ label: "1 à 49 %", value: 1 }], deadlines: [{ label: "En retard", value: 1 }],
     workload: [{ label: "Awa Koné", projects: 1, tasks: 2 }], alerts: [{ key: "HIGH", label: "Élevé", value: 1 }],
+    by_health: [{ key: "late", label: "En retard", value: 3 }, { key: "blocked", label: "Bloqué / en attente", value: 2 }],
   },
+  entities: [
+    { label: "ACME", projects: 1, tasks: 0, active: 1, done: 0, progress_avg: 40, actions_open: 1, actions_late: 1, alerts_open: 1, hours: 6, late: 1, blocked: 0 },
+    { label: "Total", projects: 1, tasks: 0, active: 1, done: 0, progress_avg: 40, actions_open: 1, actions_late: 1, alerts_open: 1, hours: 6, late: 1, blocked: 0, total: true },
+  ],
+  people: [{ key: "u4", name: "Awa Koné", user_id: 4, carried: 1, carried_active: 1, participations: 0, actions_open: 1, actions_late: 1, alerts_open: 1, hours: 60, occupation: 0.375 }],
+  upcoming: [{ due: "2026-04-10", days_left: -2, ref: "P01", row_id: "project-7", title: "Portail Fournisseurs", action: "Recette des écrans", task_id: 31, owner: "Awa Koné", status: "late", status_label: "En retard", inherited: false }],
+  attention: [{ row_id: "project-7", ref: "P01", title: "Portail Fournisseurs", companies: ["ACME"], progress: 40, health: "late", health_label: "En retard", reason: "En attente du capteur" }],
+  time: TIME,
   options: {
     companies: ["ACME", "Beta SA"], owners: [{ value: "u:4", label: "Awa Koné" }], projects: [{ value: "7", label: "Portail Fournisseurs" }],
     workspaces: [{ value: "1", label: "Alpha" }],
     statuses: [{ value: "en_cours", label: "En cours" }, { value: "suspendu", label: "Suspendu" }],
+    health: [{ value: "late", label: "En retard" }, { value: "blocked", label: "Bloqué / en attente" }],
     alerts: [{ value: "any", label: "Avec alerte" }],
   },
-  filters: ["Entreprise : ACME"], scope: { label: "tous les projets de Alpha", restricted: false }, can_import: true,
+  filters: ["Entreprise : ACME"], scope: { label: "tous les projets de Alpha", restricted: false }, can_import: true, can_resolve: true,
   generated_at: "2026-04-12T08:00:00Z",
 };
 
@@ -123,14 +159,27 @@ describe("Pilotage › Suivi Pôle Développement", () => {
     expect(await screen.findByRole("heading", { name: "Suivi Pôle Développement" })).toBeInTheDocument();
     expect(screen.getByText(/tous les projets de Alpha · 1 ligne\(s\) sur 3/)).toBeInTheDocument();
     const kpis = screen.getByRole("region", { name: "Indicateurs clés" });
-    ["Projets actifs", "Réalisés", "Suspendus", "En retard", "Échéances proches", "Avancement moyen", "Projets bloqués",
-      "Décisions en attente", "Tâches ouvertes", "Tâches en retard"].forEach((label) => expect(within(kpis).getByText(label)).toBeInTheDocument());
+    // Les 12 indicateurs du tableau de bord du classeur.
+    ["Projets & tâches", "En cours", "Réalisés", "Avancement moyen", "En retard", "Bloqués / en attente", "Actions menées",
+      "Actions à mener", "Actions en retard", "Échéances ≤ 7 jours", "Alertes ouvertes", "Heures saisies"].forEach(
+      (label) => expect(within(kpis).getByText(label)).toBeInTheDocument());
+    expect(within(kpis).getByText("dont 2 à 0 %")).toBeInTheDocument();
+    expect(within(kpis).getByText("9 sans échéance")).toBeInTheDocument();
+    expect(within(kpis).getByText("4 levée(s)")).toBeInTheDocument();
+    expect(within(kpis).getByText("dont 6 h hors suivi")).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: /Portefeuille/ });
+    expect(within(table).getByText("P01")).toBeInTheDocument();
+    expect(within(table).getByText("En retard")).toBeInTheDocument();
+    expect(within(table).getByText("+ 1 participant")).toBeInTheDocument();
+    expect(within(table).getByText("Un seul porteur attendu")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Portail Fournisseurs" })).toHaveAttribute("href", "/projects/7");
     expect(screen.getByRole("link", { name: /Importer le suivi/ })).toHaveAttribute("href", "/imports/tracking");
     expect(await screen.findByText("1 projet bloqué : Portail Fournisseurs.")).toBeInTheDocument();
     expect(screen.queryByText("En attente du capteur")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Afficher le détail de Portail Fournisseurs" }));
-    expect(screen.getAllByText("Cadrage validé")).toHaveLength(2);
+    expect(screen.getByText("Cadrage validé")).toBeInTheDocument();
+    expect(screen.getByText("Point hebdo le lundi")).toBeInTheDocument();
+    expect(screen.getByText("Bintou Diallo")).toBeInTheDocument();
     expect(screen.getByText("En attente du capteur")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Recette des écrans" })).toHaveAttribute("href", "/tasks/31");
   });
@@ -145,8 +194,68 @@ describe("Pilotage › Suivi Pôle Développement", () => {
     await waitFor(() => expect(calls(spy, "tracking/export/").length).toBe(1));
     const url = new URL(calls(spy, "tracking/export/")[0]!, "http://devflow.local");
     expect(url.searchParams.get("fmt")).toBe("xlsx");
+    expect(url.searchParams.get("layout")).toBeNull(); // classeur de suivi (défaut Django)
     expect(url.searchParams.get("company")).toBe("ACME");
     expect(url.searchParams.get("status")).toBe("suspendu");
+    // La feuille Direction historique reste disponible.
+    fireEvent.click(screen.getByRole("button", { name: /Feuille Direction/ }));
+    await waitFor(() => expect(calls(spy, "tracking/export/").length).toBe(2));
+    expect(new URL(calls(spy, "tracking/export/")[1]!, "http://devflow.local").searchParams.get("layout")).toBe("direction");
+  });
+
+  it("filtre par santé depuis les indicateurs (paramètre transmis à l'API)", async () => {
+    const spy = mockApi({ "auth/me/": ME, "tracking/board/": BOARD, "tracking/brief/": BRIEF });
+    renderPage(<PilotagePage />, "/pilotage/suivi");
+    await screen.findByRole("heading", { name: "Suivi Pôle Développement" });
+    fireEvent.click(within(screen.getByRole("region", { name: "Indicateurs clés" })).getByRole("button", { name: /Bloqués \/ en attente/ }));
+    await waitFor(() => expect(calls(spy, "tracking/board/").some((u) => /health=blocked/.test(u))).toBe(true));
+  });
+
+  it("présente les onglets Actions, Alertes, Synthèse et Temps du classeur", async () => {
+    mockApi({ "auth/me/": ME, "tracking/board/": BOARD, "tracking/brief/": BRIEF });
+    renderPage(<PilotagePage />, "/pilotage/suivi?vue=actions");
+    const actions = await screen.findByRole("table", { name: "Actions du suivi" });
+    expect(within(actions).getByRole("link", { name: "Recette des écrans" })).toHaveAttribute("href", "/tasks/31");
+    expect(within(actions).getByText("En retard")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Menées/ }));
+    expect(within(screen.getByRole("table", { name: "Actions du suivi" })).getByText("Cadrage validé")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Alertes/ }));
+    const alerts = await screen.findByRole("table", { name: "Registre des alertes" });
+    expect(within(alerts).getByText("Valider le bon de commande")).toBeInTheDocument();
+    expect(within(alerts).getByText("Achats")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Levées/ }));
+    expect(within(screen.getByRole("table", { name: "Registre des alertes" })).getByText("Serveur indisponible")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Synthèse/ }));
+    expect(await screen.findByRole("table", { name: "Synthèse par entité" })).toBeInTheDocument();
+    expect(within(screen.getByRole("table", { name: "Charge par collaborateur" })).getByText("38 %")).toBeInTheDocument();
+    expect(within(screen.getByRole("table", { name: "Lignes à surveiller" })).getByText("En attente du capteur")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Temps/ }));
+    const time = await screen.findByRole("region", { name: "Indicateurs de saisie" });
+    expect(within(time).getByText("83 %")).toBeInTheDocument();
+    expect(within(screen.getByRole("table", { name: "Heures par collaborateur et par semaine" })).getByText("32 h")).toBeInTheDocument();
+  });
+
+  it("lève une alerte du registre (POST scopé par Django) puis recharge le suivi", async () => {
+    const spy = mockApi({
+      "auth/me/": ME, "tracking/board/": BOARD, "tracking/brief/": BRIEF,
+      "POST tracking/alerts/risk/9/": { id: 9, type: "risk", state: "resolved", state_label: "Levée", resolved_on: "2026-04-12" },
+    });
+    renderPage(<PilotagePage />, "/pilotage/suivi?vue=alertes");
+    fireEvent.click(await screen.findByRole("button", { name: "Lever l'alerte « En attente du capteur »" }));
+    await waitFor(() => expect(spy.mock.calls.some(([input, init]) => String(input).includes("tracking/alerts/risk/9/") && init?.method === "POST")).toBe(true));
+    const sent = spy.mock.calls.find(([input]) => String(input).includes("tracking/alerts/risk/9/"))![1]!;
+    expect(JSON.parse(String(sent.body))).toEqual({ action: "resolve" });
+    await waitFor(() => expect(calls(spy, "tracking/board/").length).toBeGreaterThan(1));
+  });
+
+  it("masque les boutons « Lever » sans droit de modification", async () => {
+    mockApi({ "auth/me/": ME, "tracking/board/": { ...BOARD, can_resolve: false }, "tracking/brief/": BRIEF });
+    renderPage(<PilotagePage />, "/pilotage/suivi?vue=alertes");
+    await screen.findByRole("table", { name: "Registre des alertes" });
+    expect(screen.queryByRole("button", { name: /Lever l'alerte/ })).not.toBeInTheDocument();
   });
 
   it("masque l'import à qui n'en a pas le droit et signale un suivi vide", async () => {
