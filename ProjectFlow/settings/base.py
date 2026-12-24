@@ -44,6 +44,7 @@ ALLOWED_HOSTS = _csv(config(
 ))
 
 # URL publique utilisée pour les liens des emails (ex. https://flow.datarium-dev.com).
+# Vide : l'accusé de réception d'un ticket ne propose pas la page de suivi.
 SITE_URL = config("SITE_URL", default="")
 
 CSRF_TRUSTED_ORIGINS = _csv(config(
@@ -212,6 +213,7 @@ CELERY_BEAT_SCHEDULE = {
     "ticket-personal-data-purge": {"task": "project.tasks.purge_ticket_personal_data_task", "schedule": crontab(hour=3, minute=30)},
     "ticket-mail-poll": {"task": "project.tasks.poll_ticket_mailboxes_task", "schedule": crontab(minute="*/2")},
     "ticket-mail-retry": {"task": "project.tasks.retry_ticket_emails_task", "schedule": crontab(minute="*/10")},
+    "ticket-stale-reminders": {"task": "project.tasks.remind_stale_tickets_task", "schedule": crontab(minute=15)},
     # Balayage de toutes les tâches DevFlow 2x/jour pour envoyer
     # automatiquement des relances aux assignees et notifier les PM.
     # Heures locales : 9h00 (matin) et 16h00 (après-midi) Africa/Abidjan.
@@ -627,15 +629,19 @@ TICKETING_ENCRYPTION_KEY = os.getenv("TICKETING_ENCRYPTION_KEY", "").strip()
 TICKETING_ENCRYPTION_KEYS_OLD = [
     key.strip() for key in os.getenv("TICKETING_ENCRYPTION_KEYS_OLD", "").split(",") if key.strip()
 ]
-TICKET_MAX_ATTACHMENT_MB = int(os.getenv("TICKET_MAX_ATTACHMENT_MB", "20"))
-TICKET_MAIL_MAX_MB = int(os.getenv("TICKET_MAIL_MAX_MB", "25"))
+# « or » : une variable présente mais vide (modèle collé dans Dokploy) garde la valeur par défaut.
+TICKET_MAX_ATTACHMENT_MB = int(os.getenv("TICKET_MAX_ATTACHMENT_MB") or 20)
+TICKET_MAIL_MAX_MB = int(os.getenv("TICKET_MAIL_MAX_MB") or 25)
+# Relance des tickets ouverts sans activité : après STALE heures (0 = désactivée), puis toutes les REPEAT heures.
+TICKET_REMINDER_STALE_HOURS = int(os.getenv("TICKET_REMINDER_STALE_HOURS") or 24)
+TICKET_REMINDER_REPEAT_HOURS = int(os.getenv("TICKET_REMINDER_REPEAT_HOURS") or 24)
 # Échecs d'authentification (API d'intégration, webhook e-mail) : au-delà de
 # LIMIT échecs par IP sur WINDOW secondes → 429. L'IP est lue dans
 # X-Forwarded-For après TRUSTED_PROXIES proxys de confiance (1 = Traefik/Dokploy ;
 # 0 = ignorer l'en-tête, accès direct sans proxy).
-TICKETING_AUTH_FAILURE_LIMIT = int(os.getenv("TICKETING_AUTH_FAILURE_LIMIT", "10"))
-TICKETING_AUTH_FAILURE_WINDOW = int(os.getenv("TICKETING_AUTH_FAILURE_WINDOW", "900"))
-TICKETING_TRUSTED_PROXIES = int(os.getenv("TICKETING_TRUSTED_PROXIES", "1"))
+TICKETING_AUTH_FAILURE_LIMIT = int(os.getenv("TICKETING_AUTH_FAILURE_LIMIT") or 10)
+TICKETING_AUTH_FAILURE_WINDOW = int(os.getenv("TICKETING_AUTH_FAILURE_WINDOW") or 900)
+TICKETING_TRUSTED_PROXIES = int(os.getenv("TICKETING_TRUSTED_PROXIES") or 1)
 # =========================
 # EMAIL CONFIG
 # =========================

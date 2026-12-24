@@ -314,6 +314,8 @@ urlpatterns += [
     path("public/apps/<str:key>/", vtp.public_app, name="api-public-app"),
     path("public/apps/<str:key>/tickets/", vtp.public_submit, name="api-public-submit"),
     path("public/apps/<str:key>/track/", vtp.public_track, name="api-public-track"),
+    path("public/apps/<str:key>/reply/", vtp.public_track, {"action": "reply"}, name="api-public-reply"),
+    path("public/apps/<str:key>/download/", vtp.public_track, {"action": "download"}, name="api-public-download"),
     path("", include(ticket_router.urls)),
 ]
 # --- fin ticketing ---

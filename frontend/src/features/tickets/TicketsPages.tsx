@@ -51,7 +51,7 @@ export function TicketCenterPage() {
         )} />
       <section aria-label="Indicateurs" className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <StatCard icon={Inbox} value={data.open} unit="ouverts" label="Tickets ouverts" hint={`${data.created_7d} sur 7 j`} to="/tickets/list?open=1" />
-        <StatCard icon={UserX} value={data.unassigned} unit="tickets" label="Non assignés" hint="File" to="/tickets/list?open=1&assignee=none" />
+        <StatCard icon={UserX} value={data.unassigned} unit="tickets" label="Non assignés" hint={data.triage ? `${data.triage} à trier` : "File"} to="/tickets/list?open=1&assignee=none" />
         <StatCard icon={AlarmClock} value={data.breached} unit="tickets" label="SLA dépassé" hint={`${data.due_24h} sous 24 h`} to="/tickets/list?breached=1" />
         <StatCard icon={UserCheck} value={data.mine} unit="tickets" label="Pour moi" hint="Voir" to="/tickets/list?open=1&assignee=me" />
       </section>
@@ -200,6 +200,7 @@ export function TicketsPage() {
           <option value="">Affectation : toutes</option>
           <option value="me">Mes tickets</option>
           <option value="none">Non assignés</option>
+          <option value="triage">À trier</option>
         </Select>
       </div>
 

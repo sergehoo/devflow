@@ -37,6 +37,7 @@ from project.api.pagination import FlexiblePagination
 from project.api.permissions import IsWorkspaceMember, WorkspaceScopedViewSetMixin
 from project.api.throttles import AIActionRateThrottle
 from project.services import ticketing as svc
+from project.services import ticketing_routing as routing
 from project.services import ticketing_webhooks as hooks
 from project.utils.workspaces import user_can_access_workspace
 
@@ -548,13 +549,46 @@ class ExternalApplicationViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelView
         return Response({"status": delivery.status})
 
 
+DOMAIN_RE = re.compile(r"^@?[a-z0-9.-]+\.[a-z]{2,}$|^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$")
+
+
+def clean_sender_patterns(value) -> list[str]:
+    """Adresses ou domaines (« client.com », « a@client.com »), normalisés."""
+    if not isinstance(value, list) or len(value) > 200:
+        raise ValidationError("Liste de domaines ou d'adresses (200 maximum).")
+    out = set()
+    for raw in value:
+        item = str(raw).strip().lower()
+        if item and not DOMAIN_RE.match(item):
+            raise ValidationError(f"Entrée invalide : {item[:60]}")
+        if item:
+            out.add(item)
+    return sorted(out)
+
+
 class RoutingRuleSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
     same_workspace_fields = ("application", "team")
 
     class Meta:
         model = dm.TicketRoutingRule
-        fields = ["id", "workspace", "name", "application", "category", "severity", "team", "auto_assign",
+        fields = ["id", "workspace", "name", "application", "category", "severity", "keywords", "senders", "team", "auto_assign",
                   "priority_override", "position", "is_active"]
+
+    def validate_keywords(self, value):
+        if not isinstance(value, list) or len(value) > 50:
+            raise ValidationError("Liste de 50 mots-clés maximum.")
+        out = []
+        for raw in value:
+            word = svc_one_line(str(raw).replace("\x00", ""))[:80]
+            if not word:
+                continue
+            if len(routing.fold(word).rstrip("* ")) < 2:
+                raise ValidationError(f"Mot-clé trop court : {word}")
+            out.append(word)
+        return list(dict.fromkeys(out))
+
+    def validate_senders(self, value):
+        return clean_sender_patterns(value)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -676,6 +710,23 @@ def ticket_row(t: dm.Ticket) -> dict:
     }
 
 
+# Raison d'une affectation (règle, classement IA) : réservée à l'équipe support.
+INTERNAL_EVENT_KEYS = {"reason", "method", "confidence"}
+
+
+def _event_values(values, internal: bool):
+    if internal or not isinstance(values, dict):
+        return values
+    return {k: v for k, v in values.items() if k not in INTERNAL_EVENT_KEYS}
+
+
+def _routing(t: dm.Ticket) -> dict | None:
+    if not t.routing_method:
+        return None
+    return {"method": t.routing_method, "label": t.get_routing_method_display(), "reason": t.routing_reason,
+            "confidence": t.routing_confidence}
+
+
 def ticket_detail(t: dm.Ticket, user) -> dict:
     manage = svc.can_manage(user, t)
     work = svc.can_work(user, t)
@@ -687,7 +738,7 @@ def ticket_detail(t: dm.Ticket, user) -> dict:
     events = t.events.select_related("actor")
     if not internal:
         comments = comments.filter(visibility="PUBLIC")
-        attachments = attachments.filter(visibility="PUBLIC")
+        attachments = svc.public_attachments(t).select_related("uploaded_by")
         events = events.filter(is_public=True)
     return {
         **ticket_row(t),
@@ -709,11 +760,13 @@ def ticket_detail(t: dm.Ticket, user) -> dict:
         } for a in attachments],
         "events": [{
             "id": e.pk, "action": e.action, "actor": _name(e.actor) if e.actor_id else e.actor_label, "origin": e.origin,
-            "old": e.old_value, "new": e.new_value, "public": e.is_public, "created_at": e.created_at,
+            "old": e.old_value, "new": _event_values(e.new_value, internal), "public": e.is_public, "created_at": e.created_at,
         } for e in events],
         "allowed_transitions": [{"value": s, "label": T.Status(s).label} for s in svc.allowed_transitions(t, user)],
         "rights": {"manage": manage, "assign": svc.can_assign(user, t), "work": work, "internal": internal,
-                   "reply": work or manage or t.created_by_id == user.pk},
+                   "reply": work or manage or svc.is_reporter(user, t)},
+        "routing": _routing(t) if internal else None,
+        "reporter_user": {"id": t.reporter_user_id, "name": _name(t.reporter_user)} if internal and t.reporter_user_id else None,
         "created_by": {"id": t.created_by_id, "name": _name(t.created_by)} if t.created_by_id else None,
         "mailbox": {"id": t.mailbox_id, "name": t.mailbox.name, "address": t.mailbox.address} if t.mailbox_id else None,
         "email_reply": bool(t.mailbox_id and t.reporter_email and t.mailbox.is_active),
@@ -784,7 +837,7 @@ class TicketViewSet(WorkspaceScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
     """Tickets visibles par l'utilisateur (RBAC + équipes + affectations)."""
 
     queryset = dm.Ticket.objects.select_related("application", "team", "assignee", "project", "task", "workspace", "sla_policy",
-                                                "created_by", "mailbox")
+                                                "created_by", "mailbox", "reporter_user")
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
     pagination_class = FlexiblePagination
     parser_classes = [JSONParser, MultiPartParser, FormParser]
@@ -806,6 +859,8 @@ class TicketViewSet(WorkspaceScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(assignee=self.request.user)
         elif assignee == "none":
             qs = qs.filter(assignee__isnull=True)
+        elif assignee == "triage":  # file de tri : équipe à confirmer
+            qs = qs.filter(routing_method=T.Routing.TRIAGE, status__in=T.OPEN_STATUSES)
         elif _digits(assignee):
             qs = qs.filter(assignee_id=int(assignee))
         if p.get("open") == "1":
@@ -898,7 +953,7 @@ class TicketViewSet(WorkspaceScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
                 lines.append(f"{title} : {obj.name if obj else p[param]}")
         assignee = p.get("assignee", "")
         if assignee:
-            lines.append("Responsable : " + {"me": "moi", "none": "non assigné"}.get(assignee, assignee))
+            lines.append("Responsable : " + {"me": "moi", "none": "non assigné", "triage": "à trier"}.get(assignee, assignee))
         if p.get("open") == "1":
             lines.append("Tickets ouverts uniquement")
         if p.get("breached") == "1":
@@ -1024,7 +1079,7 @@ class TicketViewSet(WorkspaceScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
         avg_first = responded.aggregate(v=Avg(F("first_response_at") - F("created_at")))["v"]
         return Response({
             "open": open_qs.count(), "unassigned": open_qs.filter(assignee__isnull=True).count(),
-            "mine": open_qs.filter(assignee=request.user).count(),
+            "triage": open_qs.filter(routing_method=T.Routing.TRIAGE).count(), "mine": open_qs.filter(assignee=request.user).count(),
             "breached": open_qs.filter(Q(first_response_breached=True) | Q(resolution_breached=True)).count(),
             "due_24h": open_qs.filter(resolution_breached=False, resolution_due__lte=now + timedelta(hours=24)).count(),
             "created_7d": qs.filter(created_at__gte=now - timedelta(days=7)).count(),
@@ -1043,13 +1098,17 @@ class TicketViewSet(WorkspaceScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
 # ═══ Canal e-mail : boîtes de support (administration) ═════════════════════
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
-DOMAIN_RE = re.compile(r"^@?[a-z0-9.-]+\.[a-z]{2,}$|^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$")
+TENANT_RE = re.compile(r"^[A-Za-z0-9.-]{3,100}$")
+MICROSOFT_HOSTS = ("office365.com", "outlook.com", "outlook.office.com")
 
 
 class TicketMailboxSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
     """Configuration d'une boîte. Les mots de passe sont en écriture seule (jamais renvoyés)."""
 
-    same_workspace_fields = ("application", "project")
+    same_workspace_fields = ("application", "project", "triage_team")
+    oauth_client_secret = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=500)
+    has_oauth_client_secret = serializers.SerializerMethodField()
+    ai_providers = serializers.SerializerMethodField()
     imap_password = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=500, trim_whitespace=False)
     smtp_password = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=500, trim_whitespace=False)
     has_imap_password = serializers.SerializerMethodField()
@@ -1060,9 +1119,11 @@ class TicketMailboxSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
     class Meta:
         model = dm.TicketMailbox
         fields = ["id", "workspace", "application", "project", "name", "address", "from_name", "is_active", "inbound",
+                  "auth_method", "oauth_tenant", "oauth_client_id", "oauth_client_secret", "has_oauth_client_secret",
+                  "import_since", "triage_team", "ai_routing", "ai_min_confidence", "ai_providers",
                   "imap_host", "imap_port", "imap_security", "imap_username", "imap_folder", "imap_password", "has_imap_password",
                   "smtp_host", "smtp_port", "smtp_security", "smtp_username", "smtp_password", "has_smtp_password",
-                  "auto_acknowledge", "default_category", "allowed_domains", "blocked_senders", "max_attachment_mb",
+                  "auto_acknowledge", "notify_status", "default_category", "allowed_domains", "blocked_senders", "max_attachment_mb",
                   "inbound_key", "webhook_url", "last_sync_at", "last_success_at", "last_error", "last_error_at",
                   "consecutive_failures", "stats", "created_at"]
         read_only_fields = ["inbound_key", "last_sync_at", "last_success_at", "last_error", "last_error_at",
@@ -1073,6 +1134,32 @@ class TicketMailboxSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
 
     def get_has_smtp_password(self, obj):
         return bool(obj.smtp_password_encrypted)
+
+    def get_has_oauth_client_secret(self, obj):
+        return bool(obj.oauth_client_secret_encrypted)
+
+    def get_ai_providers(self, obj):
+        """Fournisseurs qui recevraient le contenu masqué des e-mails (vide : aucun configuré)."""
+        if "ai_providers" not in self.context:
+            self.context["ai_providers"] = routing.ai_provider_names()
+        return self.context["ai_providers"]
+
+    def validate_oauth_tenant(self, value):
+        value = (value or "").strip()
+        if value and not TENANT_RE.match(value):
+            raise ValidationError("ID de l'annuaire invalide (identifiant ou domaine du locataire).")
+        return value
+
+    def validate_oauth_client_id(self, value):
+        value = (value or "").strip()
+        if value and not re.fullmatch(r"[0-9a-fA-F-]{36}", value):
+            raise ValidationError("ID d'application (client) invalide.")
+        return value
+
+    def validate_ai_min_confidence(self, value):
+        if not 50 <= value <= 100:
+            raise ValidationError("Entre 50 et 100 %.")
+        return value
 
     def get_webhook_url(self, obj):
         request = self.context.get("request")
@@ -1122,23 +1209,11 @@ class TicketMailboxSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
             raise ValidationError("Entre 1 et 50 Mo.")
         return value
 
-    def _patterns(self, value):
-        if not isinstance(value, list) or len(value) > 200:
-            raise ValidationError("Liste de domaines ou d'adresses (200 maximum).")
-        out = []
-        for raw in value:
-            item = str(raw).strip().lower()
-            if item and not DOMAIN_RE.match(item):
-                raise ValidationError(f"Entrée invalide : {item[:60]}")
-            if item:
-                out.append(item)
-        return sorted(set(out))
-
     def validate_allowed_domains(self, value):
-        return self._patterns(value)
+        return clean_sender_patterns(value)
 
     def validate_blocked_senders(self, value):
-        return self._patterns(value)
+        return clean_sender_patterns(value)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -1148,13 +1223,25 @@ class TicketMailboxSerializer(_SameWorkspaceMixin, serializers.ModelSerializer):
         if dm.TicketMailbox.objects.filter(workspace=ws, address__iexact=address).exclude(pk=getattr(self.instance, "pk", None)).exists():
             raise ValidationError({"address": "Cette adresse est déjà configurée dans le workspace."})
         get = lambda k: attrs.get(k, getattr(self.instance, k, ""))  # noqa: E731
+        oauth = get("auth_method") == dm.TicketMailbox.Auth.OAUTH2
+        if oauth:
+            missing = [label for key, label in (("oauth_tenant", "ID de l'annuaire"), ("oauth_client_id", "ID de l'application")) if not get(key)]
+            if not (attrs.get("oauth_client_secret") or getattr(self.instance, "oauth_client_secret_encrypted", "")):
+                missing.append("secret client")
+            if missing:
+                raise ValidationError({"oauth_tenant": f"Requis pour Microsoft 365 : {', '.join(missing)}."})
         if get("inbound") == dm.TicketMailbox.Inbound.IMAP:
-            missing = [label for key, label in (("imap_host", "serveur IMAP"), ("imap_username", "identifiant IMAP")) if not get(key)]
-            if not (attrs.get("imap_password") or getattr(self.instance, "imap_password_encrypted", "")):
+            if oauth and not get("imap_username"):
+                attrs["imap_username"] = address
+            missing = [label for key, label in (("imap_host", "serveur IMAP"), ("imap_username", "identifiant IMAP"))
+                       if not (attrs.get(key) or get(key))]
+            if not oauth and not (attrs.get("imap_password") or getattr(self.instance, "imap_password_encrypted", "")):
                 missing.append("mot de passe IMAP")
             if missing:
                 raise ValidationError({"imap_host": f"Requis pour la relève IMAP : {', '.join(missing)}."})
-        if get("smtp_host") and not (attrs.get("smtp_password") or getattr(self.instance, "smtp_password_encrypted", "")) and get("smtp_username"):
+            if not oauth and routing.matched_sender(get("imap_host"), MICROSOFT_HOSTS):
+                raise ValidationError({"auth_method": "Microsoft 365 refuse les mots de passe en IMAP : choisissez « Microsoft 365 (OAuth2) »."})
+        if not oauth and get("smtp_host") and not (attrs.get("smtp_password") or getattr(self.instance, "smtp_password_encrypted", "")) and get("smtp_username"):
             raise ValidationError({"smtp_password": "Mot de passe SMTP requis."})
         return attrs
 
@@ -1165,6 +1252,7 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
     queryset = dm.TicketMailbox.objects.select_related("workspace", "application", "project")
     serializer_class = TicketMailboxSerializer
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    SECRETS = ("imap_password", "smtp_password", "oauth_client_secret")
 
     def get_queryset(self):
         from project.services.rbac import rbac_workspace_ids
@@ -1180,7 +1268,7 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
     def _apply_secrets(self, mailbox, data):
         from project.services import ticketing_email as mail
 
-        for name in ("imap_password", "smtp_password"):
+        for name in self.SECRETS:
             if data.get(name):
                 mail.set_secret(mailbox, name, data[name])
 
@@ -1196,8 +1284,10 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
         data = dict(serializer.validated_data)
         mailbox = dm.TicketMailbox(inbound_key=mail.new_inbound_key(), created_by=request.user)
         self._apply_secrets(mailbox, data)
-        for key in ("imap_password", "smtp_password"):
+        for key in self.SECRETS:
             data.pop(key, None)
+        # Par défaut, les messages déjà présents ne créent ni ticket ni accusé de réception (``null`` : tout importer).
+        data.setdefault("import_since", timezone.now())
         for k, v in data.items():
             setattr(mailbox, k, v)
         mailbox.save()
@@ -1214,7 +1304,10 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
             raise ValidationError({"workspace": "Le workspace d'une boîte ne peut pas changer."})
         data = serializer.validated_data
         self._apply_secrets(serializer.instance, data)
-        for key in ("imap_password", "smtp_password"):
+        changed_access = any(data.get(key) for key in self.SECRETS) or any(
+            k in data and data[k] != getattr(serializer.instance, k)
+            for k in ("auth_method", "oauth_tenant", "oauth_client_id", "imap_security", "is_active"))
+        for key in self.SECRETS:
             data.pop(key, None)
         changed_server = any(k in data and data[k] != getattr(serializer.instance, k)
                              for k in ("imap_host", "imap_port", "imap_username", "imap_folder"))
@@ -1222,6 +1315,8 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
         if changed_server:  # nouveau serveur ou dossier : la relève repart de zéro (déduplication par Message-ID)
             dm.TicketMailbox.objects.filter(pk=mailbox.pk).update(last_uid=0, uid_validity=0, next_poll_at=None,
                                                                    consecutive_failures=0, alert_sent_at=None)
+        elif changed_access:  # identifiants corrigés : relève au prochain passage, sans attendre la fin du délai d'échec
+            dm.TicketMailbox.objects.filter(pk=mailbox.pk).update(next_poll_at=None)
 
     def perform_destroy(self, instance):
         _require_admin(self.request.user, instance.workspace_id)
@@ -1267,7 +1362,7 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
     def messages(self, request, pk=None):
         """Historique des messages traités (filtre ``status``, ``direction``)."""
         mailbox = self._admin_object()
-        qs = mailbox.messages.select_related("ticket").order_by("-created_at")
+        qs = mailbox.messages.select_related("ticket", "ticket__team").order_by("-created_at")
         if request.query_params.get("status"):
             qs = qs.filter(status__in=request.query_params["status"].split(","))
         if request.query_params.get("direction") in ("IN", "OUT"):
@@ -1278,7 +1373,9 @@ class TicketMailboxViewSet(WorkspaceScopedViewSetMixin, viewsets.ModelViewSet):
             "id": m.pk, "direction": m.direction, "kind": m.kind, "kind_label": m.get_kind_display(), "status": m.status,
             "status_label": m.get_status_display(), "from": m.from_address, "from_name": m.from_name, "to": m.to_addresses,
             "subject": m.subject, "reason": m.reason, "size": m.size, "attempt": m.attempt, "created_at": m.created_at,
-            "processed_at": m.processed_at, "ticket": {"id": m.ticket_id, "reference": m.ticket.reference} if m.ticket_id else None,
+            "processed_at": m.processed_at,
+            "ticket": {"id": m.ticket_id, "reference": m.ticket.reference, "team": m.ticket.team.name if m.ticket.team_id else "",
+                       "routing": _routing(m.ticket)} if m.ticket_id else None,
             "can_reprocess": m.status in ("REJECTED", "IGNORED", "FAILED", "DEAD") and (m.direction == "OUT" or bool(m.raw)),
         } for m in page])
 

@@ -16,30 +16,40 @@ import { can } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { api } from "@/services/api";
 import { useConfigList, useConfigSave, useMailMessages, useWorkspaceOptions, type ExternalApp, type Mailbox } from "./api";
-import { CATEGORIES } from "./constants";
+import { CATEGORIES, splitSenders } from "./constants";
 import { Header } from "./SupportAdminPages";
 
 type ConnResult = { imap: { ok: boolean; detail: string } | null; smtp: { ok: boolean; detail: string } | null };
 
-const list = (value: string) => value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+const SECRETS = ["imap_password", "smtp_password", "oauth_client_secret"] as const;
+/** Serveurs Microsoft 365 : la lecture IMAP y exige OAuth2 (mots de passe refusés par Microsoft). */
+const MICROSOFT: Partial<Mailbox> = {
+  auth_method: "OAUTH2", imap_host: "outlook.office365.com", imap_port: 993, imap_security: "SSL",
+  smtp_host: "smtp.office365.com", smtp_port: 587, smtp_security: "STARTTLS",
+};
 const secLabel = { SSL: "SSL/TLS", STARTTLS: "STARTTLS" } as const;
 
 function MailboxForm({ box, workspace, onDone }: { box: Partial<Mailbox>; workspace: number; onDone: (saved?: Mailbox) => void }) {
-  const { projects } = useWorkspaceOptions(workspace);
+  const { projects, teams } = useWorkspaceOptions(workspace);
   const apps = useConfigList<ExternalApp>("ticket-applications", workspace);
   const save = useConfigSave<Mailbox>("ticket-mailboxes");
   const [f, setF] = useState<Partial<Mailbox>>(() => ({
     workspace, inbound: "IMAP", imap_port: 993, imap_security: "SSL", imap_folder: "INBOX", smtp_port: 465, smtp_security: "SSL",
-    auto_acknowledge: true, default_category: "QUESTION", allowed_domains: [], blocked_senders: [], max_attachment_mb: 10, is_active: true, ...box,
+    auto_acknowledge: true, notify_status: true, default_category: "QUESTION", allowed_domains: [], blocked_senders: [], max_attachment_mb: 10, is_active: true,
+    auth_method: "PASSWORD", ai_routing: true, ai_min_confidence: 70, triage_team: null, ...box,
   }));
+  const [importAll, setImportAll] = useState(false);
   const [domains, setDomains] = useState((box.allowed_domains ?? []).join(", "));
   const [blocked, setBlocked] = useState((box.blocked_senders ?? []).join(", "));
   const set = (patch: Partial<Mailbox>) => setF((x) => ({ ...x, ...patch }));
   const imap = f.inbound === "IMAP";
+  const oauth = f.auth_method === "OAUTH2";
+  const providers = box.ai_providers;
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const payload: Partial<Mailbox> = { ...f, allowed_domains: list(domains), blocked_senders: list(blocked) };
-    (["imap_password", "smtp_password"] as const).forEach((k) => { if (!payload[k]) delete payload[k]; });
+    const payload: Partial<Mailbox> = { ...f, allowed_domains: splitSenders(domains), blocked_senders: splitSenders(blocked) };
+    SECRETS.forEach((k) => { if (!payload[k]) delete payload[k]; });
+    if (!box.id && importAll) payload.import_since = null; // sinon : seuls les messages reçus à partir de maintenant
     save.mutate(payload, {
       onSuccess: (saved) => { toast.success(box.id ? "Boîte mise à jour." : "Boîte créée."); onDone(saved); },
       onError: (err) => toast.error(err.message),
@@ -67,7 +77,29 @@ function MailboxForm({ box, workspace, onDone }: { box: Partial<Mailbox>; worksp
             <option value="IMAP">IMAP (relève toutes les 2 min)</option><option value="WEBHOOK">Webhook du fournisseur e-mail</option>
           </Select>
         </Field>
+        <Field id="mb-auth" label="Connexion au serveur">
+          <Select id="mb-auth" value={f.auth_method} onChange={(e) => set(e.target.value === "OAUTH2" ? MICROSOFT
+            : { auth_method: "PASSWORD", ...(f.imap_host === MICROSOFT.imap_host ? { imap_host: "", smtp_host: "" } : {}) })}>
+            <option value="PASSWORD">Identifiant et mot de passe</option><option value="OAUTH2">Microsoft 365 (OAuth2)</option>
+          </Select>
+        </Field>
       </fieldset>
+
+      {oauth && (
+        <fieldset className="grid gap-3 sm:grid-cols-2">
+          <legend className="mb-2 text-xs font-bold uppercase tracking-[0.12em] text-brand">Microsoft 365</legend>
+          <p className="-mt-1 text-xs text-muted-foreground sm:col-span-2">
+            Microsoft refuse les mots de passe en IMAP. Un administrateur Microsoft 365 crée une inscription d'application dans Microsoft Entra,
+            lui accorde IMAP.AccessAsApp et SMTP.SendAsApp, puis l'accès à cette boîte uniquement.
+          </p>
+          <Field id="mb-tenant" label="ID de l'annuaire (locataire)"><Input id="mb-tenant" required autoComplete="off" value={f.oauth_tenant ?? ""} onChange={(e) => set({ oauth_tenant: e.target.value.trim() })} /></Field>
+          <Field id="mb-client" label="ID d'application (client)"><Input id="mb-client" required autoComplete="off" value={f.oauth_client_id ?? ""} onChange={(e) => set({ oauth_client_id: e.target.value.trim() })} /></Field>
+          <Field id="mb-secret" label="Secret client (valeur)" hint={box.has_oauth_client_secret ? "Laisser vide pour conserver." : "Chiffré, jamais réaffiché. Notez sa date d'expiration."}>
+            <Input id="mb-secret" type="password" autoComplete="new-password" required={!box.has_oauth_client_secret} value={f.oauth_client_secret ?? ""}
+              onChange={(e) => set({ oauth_client_secret: e.target.value })} placeholder={box.has_oauth_client_secret ? "••••••••" : ""} />
+          </Field>
+        </fieldset>
+      )}
 
       {imap && (
         <fieldset className="grid gap-3 sm:grid-cols-3">
@@ -79,11 +111,15 @@ function MailboxForm({ box, workspace, onDone }: { box: Partial<Mailbox>; worksp
               <option value="SSL">SSL/TLS (993)</option><option value="STARTTLS">STARTTLS (143)</option>
             </Select>
           </Field>
-          <Field id="mb-iuser" label="Identifiant"><Input id="mb-iuser" required autoComplete="off" value={f.imap_username ?? ""} onChange={(e) => set({ imap_username: e.target.value })} /></Field>
-          <Field id="mb-ipass" label="Mot de passe" hint={box.has_imap_password ? "Laisser vide pour conserver." : "Chiffré, jamais réaffiché."}>
-            <Input id="mb-ipass" type="password" autoComplete="new-password" required={!box.has_imap_password} value={f.imap_password ?? ""}
-              onChange={(e) => set({ imap_password: e.target.value })} placeholder={box.has_imap_password ? "••••••••" : ""} />
+          <Field id="mb-iuser" label={oauth ? "Boîte à lire" : "Identifiant"}>
+            <Input id="mb-iuser" required={!oauth} autoComplete="off" value={f.imap_username ?? ""} onChange={(e) => set({ imap_username: e.target.value })} placeholder={oauth ? f.address || "Adresse de support" : ""} />
           </Field>
+          {!oauth && (
+            <Field id="mb-ipass" label="Mot de passe" hint={box.has_imap_password ? "Laisser vide pour conserver." : "Chiffré, jamais réaffiché."}>
+              <Input id="mb-ipass" type="password" autoComplete="new-password" required={!box.has_imap_password} value={f.imap_password ?? ""}
+                onChange={(e) => set({ imap_password: e.target.value })} placeholder={box.has_imap_password ? "••••••••" : ""} />
+            </Field>
+          )}
           <Field id="mb-folder" label="Dossier"><Input id="mb-folder" value={f.imap_folder ?? "INBOX"} onChange={(e) => set({ imap_folder: e.target.value })} /></Field>
         </fieldset>
       )}
@@ -98,16 +134,46 @@ function MailboxForm({ box, workspace, onDone }: { box: Partial<Mailbox>; worksp
             <option value="SSL">SSL/TLS (465)</option><option value="STARTTLS">STARTTLS (587)</option>
           </Select>
         </Field>
-        <Field id="mb-suser" label="Identifiant"><Input id="mb-suser" autoComplete="off" value={f.smtp_username ?? ""} onChange={(e) => set({ smtp_username: e.target.value })} /></Field>
-        <Field id="mb-spass" label="Mot de passe" hint={box.has_smtp_password ? "Laisser vide pour conserver." : undefined}>
-          <Input id="mb-spass" type="password" autoComplete="new-password" value={f.smtp_password ?? ""} onChange={(e) => set({ smtp_password: e.target.value })}
-            placeholder={box.has_smtp_password ? "••••••••" : ""} />
+        {!oauth && <>
+          <Field id="mb-suser" label="Identifiant"><Input id="mb-suser" autoComplete="off" value={f.smtp_username ?? ""} onChange={(e) => set({ smtp_username: e.target.value })} /></Field>
+          <Field id="mb-spass" label="Mot de passe" hint={box.has_smtp_password ? "Laisser vide pour conserver." : undefined}>
+            <Input id="mb-spass" type="password" autoComplete="new-password" value={f.smtp_password ?? ""} onChange={(e) => set({ smtp_password: e.target.value })}
+              placeholder={box.has_smtp_password ? "••••••••" : ""} />
+          </Field>
+        </>}
+      </fieldset>
+
+      <fieldset className="grid gap-3 sm:grid-cols-2">
+        <legend className="mb-2 text-xs font-bold uppercase tracking-[0.12em] text-brand">Affectation automatique</legend>
+        <p className="-mt-1 text-xs text-muted-foreground sm:col-span-2">
+          Les <Link to="/tickets/settings" target="_blank" rel="noreferrer" className="font-medium text-foreground underline underline-offset-2 hover:text-brand">règles de routage</Link> s'appliquent
+          d'abord. Sinon, le contenu est comparé au nom et à la description des équipes ; en cas de doute, le ticket va dans la file de tri.
+        </p>
+        <Field id="mb-triage" label="File de tri">
+          <Select id="mb-triage" value={f.triage_team ?? ""} onChange={(e) => set({ triage_team: e.target.value ? Number(e.target.value) : null })}>
+            <option value="">Équipe par défaut de l'application</option>{teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </Select>
         </Field>
+        <Field id="mb-conf" label="Confiance minimale de l'IA (%)" hint="En dessous, le ticket va dans la file de tri.">
+          <Input id="mb-conf" type="number" min={50} max={100} disabled={!f.ai_routing} value={f.ai_min_confidence ?? 70} onChange={(e) => set({ ai_min_confidence: Number(e.target.value) })} />
+        </Field>
+        <div className="space-y-2 sm:col-span-2">
+          <label className="inline-flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={Boolean(f.ai_routing)} onChange={(e) => set({ ai_routing: e.target.checked })} aria-describedby="mb-ai-note" />
+            Classer par IA les e-mails qu'aucune règle ne couvre
+          </label>
+          <p id="mb-ai-note" className={cn("rounded-2xl p-3 text-xs", f.ai_routing ? "bg-warning/10 text-foreground" : "bg-muted text-muted-foreground")}>
+            {!f.ai_routing ? "Désactivé : aucun contenu d'e-mail n'est envoyé à un fournisseur d'IA pour l'affectation."
+              : providers && !providers.length ? "Aucun fournisseur d'IA n'est configuré sur le serveur : le classement se fait localement, par mots communs avec les équipes."
+                : <>L'objet et le texte des e-mails sont envoyés à un service externe ({providers?.length ? providers.join(", ") : "fournisseur d'IA du serveur, DeepSeek par défaut"}).
+                  Adresses, liens et longs numéros sont masqués ; les noms cités dans le texte ne le sont pas. Les pièces jointes ne sont jamais envoyées.</>}
+          </p>
+        </div>
       </fieldset>
 
       <fieldset className="grid gap-3 sm:grid-cols-2">
         <legend className="mb-2 text-xs font-bold uppercase tracking-[0.12em] text-brand">Règles de réception</legend>
-        <Field id="mb-cat" label="Catégorie des nouveaux tickets">
+        <Field id="mb-cat" label="Catégorie par défaut" hint="Utilisée quand le contenu n'en indique pas une.">
           <Select id="mb-cat" value={f.default_category} onChange={(e) => set({ default_category: e.target.value })}>
             {CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
           </Select>
@@ -121,7 +187,13 @@ function MailboxForm({ box, workspace, onDone }: { box: Partial<Mailbox>; worksp
         </Field>
         <div className="flex flex-wrap gap-4 text-sm sm:col-span-2">
           <label className="inline-flex items-center gap-2"><input type="checkbox" checked={Boolean(f.auto_acknowledge)} onChange={(e) => set({ auto_acknowledge: e.target.checked })} />Accusé de réception avec la référence</label>
+          <label className="inline-flex items-center gap-2"><input type="checkbox" checked={f.notify_status !== false} onChange={(e) => set({ notify_status: e.target.checked })} />Prévenir le déclarant : prise en charge, résolution, annulation</label>
           <label className="inline-flex items-center gap-2"><input type="checkbox" checked={f.is_active !== false} onChange={(e) => set({ is_active: e.target.checked })} />Boîte active</label>
+          {imap && !box.id && (
+            <label className="inline-flex items-center gap-2">
+              <input type="checkbox" checked={importAll} onChange={(e) => setImportAll(e.target.checked)} />Importer aussi les messages déjà présents (un ticket et un accusé par message)
+            </label>
+          )}
         </div>
       </fieldset>
 
@@ -173,8 +245,14 @@ function MessageHistory({ box }: { box: Mailbox }) {
                 <p className="truncate font-medium">{m.subject || "(sans objet)"}</p>
                 <p className="truncate text-xs text-muted-foreground">
                   {m.direction === "IN" ? m.from : m.to} · {formatDateTime(m.created_at)} · {m.kind_label}
-                  {m.ticket && <> · <Link to={`/tickets/${m.ticket.id}`} className="font-medium text-foreground hover:text-brand">{m.ticket.reference}</Link></>}
                 </p>
+                {m.ticket && (
+                  <p className="text-xs text-muted-foreground">
+                    <Link to={`/tickets/${m.ticket.id}`} className="font-medium text-foreground hover:text-brand">{m.ticket.reference}</Link>
+                    {m.ticket.routing?.method === "TRIAGE" ? <span className="font-medium text-warning"> → à trier{m.ticket.team ? ` (${m.ticket.team})` : ""}</span>
+                      : m.ticket.team ? ` → ${m.ticket.team}` : ""}
+                  </p>
+                )}
                 {m.reason && <p className="text-xs text-muted-foreground">{m.reason}</p>}
               </div>
               <span className={cn("text-xs font-semibold", STATUS_TONE[m.status])}>{m.status_label}</span>
@@ -201,7 +279,7 @@ function ConnectionResult({ value }: { value: ConnResult }) {
   );
 }
 
-function MailboxCard({ box, appName, onEdit, onSecret }: { box: Mailbox; appName: string; onEdit: () => void; onSecret: (s: { url: string; secret: string }) => void }) {
+function MailboxCard({ box, appName, triage, onEdit, onSecret }: { box: Mailbox; appName: string; triage: string; onEdit: () => void; onSecret: (s: { url: string; secret: string }) => void }) {
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ConnResult | null>(null);
   const [history, setHistory] = useState(false);
@@ -236,7 +314,7 @@ function MailboxCard({ box, appName, onEdit, onSecret }: { box: Mailbox; appName
   };
   const stats = box.stats ?? {};
   return (
-    <Card className="p-5 sm:p-6">
+    <Card className="min-w-0 p-5 sm:p-6">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-3">
           <span className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-soft text-foreground" aria-hidden="true">
@@ -254,11 +332,17 @@ function MailboxCard({ box, appName, onEdit, onSecret }: { box: Mailbox; appName
       </div>
       <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
         <dt className="text-muted-foreground">Réception</dt>
-        <dd>{box.inbound === "IMAP" ? `IMAP ${box.imap_host}:${box.imap_port} · ${secLabel[box.imap_security]} · ${box.imap_folder}` : "Webhook du fournisseur (signature HMAC)"}</dd>
+        <dd>{box.inbound === "IMAP" ? `IMAP ${box.imap_host}:${box.imap_port} · ${secLabel[box.imap_security]} · ${box.imap_folder}${box.auth_method === "OAUTH2" ? " · Microsoft 365" : ""}` : "Webhook du fournisseur (signature HMAC)"}</dd>
         <dt className="text-muted-foreground">Envoi</dt>
         <dd>{box.smtp_host ? `SMTP ${box.smtp_host}:${box.smtp_port} · ${secLabel[box.smtp_security]}` : "Messagerie DevFlow (Répondre à : boîte)"}</dd>
         {box.inbound === "IMAP" && <><dt className="text-muted-foreground">Dernière relève</dt><dd>{box.last_sync_at ? formatDateTime(box.last_sync_at) : "—"}{box.last_success_at ? ` · succès ${formatDateTime(box.last_success_at)}` : ""}</dd></>}
         {box.inbound === "WEBHOOK" && <><dt className="text-muted-foreground">URL</dt><dd className="break-all font-mono">{box.webhook_url}</dd></>}
+        <dt className="text-muted-foreground">Affectation</dt>
+        <dd>
+          <Link to="/tickets/settings" className="font-medium hover:text-brand">Règles</Link>, puis {!box.ai_routing ? "mots communs avec les équipes (IA désactivée)"
+            : box.ai_providers.length ? `IA ${box.ai_providers.join(", ")} (≥ ${box.ai_min_confidence} %)` : "mots communs avec les équipes (aucun fournisseur d'IA configuré)"}, sinon file de tri{triage ? ` ${triage}` : ""}
+        </dd>
+        {box.inbound === "IMAP" && box.import_since && <><dt className="text-muted-foreground">Messages repris</dt><dd>À partir du {formatDateTime(box.import_since)}</dd></>}
         <dt className="text-muted-foreground">7 derniers jours</dt>
         <dd>{stats.PROCESSED ?? 0} traité(s) · {(stats.REJECTED ?? 0) + (stats.DEAD ?? 0)} rejeté(s) · {stats.IGNORED ?? 0} ignoré(s)</dd>
       </dl>
@@ -315,13 +399,14 @@ export function EmailChannelsPage() {
   const admin = can(me?.permissions, "ticket.admin");
   const { data, isPending, isError, error, refetch } = useConfigList<Mailbox>("ticket-mailboxes", admin ? workspace : undefined);
   const apps = useConfigList<ExternalApp>("ticket-applications", admin ? workspace : undefined);
+  const { teams } = useWorkspaceOptions(admin ? workspace : undefined);
   const [editing, setEditing] = useState<Partial<Mailbox> | null>(null);
   const [secret, setSecret] = useState<{ url: string; secret: string } | null>(null);
   if (!workspace) return <EmptyState title="Aucun workspace" />;
   const appName = (id: number) => apps.data?.results.find((a) => a.id === id)?.name ?? "Application";
   return (
     <div className="space-y-5">
-      <Header title="Canaux e-mail" description="Boîtes de support : chaque e-mail crée ou complète un ticket, avec accusé de réception et réponses bidirectionnelles."
+      <Header title="Canaux e-mail" description="Boîtes de support : chaque e-mail crée ou complète un ticket, affecté à la bonne équipe d'après son contenu."
         action={admin && <Button size="sm" onClick={() => setEditing({})}><Plus />Nouvelle boîte</Button>} />
       {!admin ? (
         <EmptyState title="Réservé aux administrateurs du support" description="La configuration des boîtes e-mail nécessite le droit ticket.admin." />
@@ -330,7 +415,7 @@ export function EmailChannelsPage() {
       ) : (
         <div className="grid gap-4 xl:grid-cols-2">
           {data.results.map((b) => (
-            <MailboxCard key={b.id} box={b} appName={appName(b.application)} onEdit={() => setEditing(b)} onSecret={setSecret} />
+            <MailboxCard key={b.id} box={b} appName={appName(b.application)} triage={teams.find((t) => t.id === b.triage_team)?.name ?? ""} onEdit={() => setEditing(b)} onSecret={setSecret} />
           ))}
         </div>
       )}

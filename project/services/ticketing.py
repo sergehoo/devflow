@@ -20,9 +20,11 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Max, Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from project import models as dm
+from project.services import ticketing_routing as routing
 
 T = dm.Ticket
 S = dm.Ticket.Status
@@ -155,15 +157,27 @@ def sanitize_url(url: str) -> str:
 ALLOWED_MIME = {
     "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain", "text/csv",
     "application/json", "application/zip", "video/mp4", "video/webm",
+    # Word, Excel, PowerPoint sans macros (les variantes à macros ont un autre type, refusé)
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
+# Exécutables, scripts et pages actives : refusés d'après le nom, quel que soit le type annoncé.
+DANGEROUS_EXT = (
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".jar", ".msi", ".ps1",
+    ".sh", ".hta", ".lnk", ".iso", ".img", ".dll", ".apk", ".html", ".htm", ".svg", ".xhtml", ".reg", ".cpl",
+)
 _MAGIC = {
     "image/png": [b"\x89PNG\r\n\x1a\n"], "image/jpeg": [b"\xff\xd8\xff"], "image/gif": [b"GIF87a", b"GIF89a"],
     "image/webp": [b"RIFF"], "application/pdf": [b"%PDF-"], "application/zip": [b"PK\x03\x04"],
+    **{mime: [b"PK\x03\x04"] for mime in ALLOWED_MIME if "openxmlformats" in mime},
 }
 
 
 def validate_upload(upload, max_mb: int) -> str:
-    """Type MIME autorisé + signature binaire cohérente + taille. Renvoie le MIME retenu."""
+    """Extension sûre + type MIME autorisé + signature binaire cohérente + taille. Renvoie le MIME retenu."""
+    if (upload.name or "").rstrip(" .").lower().endswith(DANGEROUS_EXT):
+        raise TicketError("Extension de fichier non autorisée.")
     mime = (getattr(upload, "content_type", "") or "").split(";")[0].strip().lower()
     if mime not in ALLOWED_MIME:
         raise TicketError(f"Type de fichier non autorisé : {mime or 'inconnu'}.")
@@ -208,7 +222,34 @@ def visible_tickets(user, qs=None):
     full = rbac_workspace_ids(user, "ticket.view")
     team_ids = dm.TeamMembership.objects.filter(user=user, workspace_id__in=ws_ids, team__isnull=False).values("team_id")
     return qs.filter(workspace_id__in=ws_ids).filter(
-        Q(workspace_id__in=full) | Q(assignee=user) | Q(team_id__in=team_ids) | Q(created_by=user))
+        Q(workspace_id__in=full) | Q(assignee=user) | Q(team_id__in=team_ids) | Q(created_by=user) | Q(reporter_user=user))
+
+
+def is_reporter(user, ticket) -> bool:
+    """Déclarant connecté : auteur de la saisie, ou compte reconnu par l'adresse de l'e-mail."""
+    return user is not None and user.pk in (ticket.created_by_id, ticket.reporter_user_id)
+
+
+def member_by_email(address: str, workspace_id: int):
+    """
+    Membre actif du workspace possédant cette adresse, sinon ``None``. L'adresse doit
+    être vérifiée (allauth) : le formulaire de compte permet d'en saisir une autre, et
+    s'attribuer celle d'un collègue donnerait accès à ses tickets.
+    """
+    from allauth.account.models import EmailAddress
+    from django.contrib.auth import get_user_model
+
+    if not address:
+        return None
+    verified = EmailAddress.objects.filter(email__iexact=address, verified=True).values("user_id")
+    declared = EmailAddress.objects.values("user_id")
+    users = (get_user_model().objects.filter(is_active=True)
+             .filter(Q(pk__in=verified) | (Q(email__iexact=address) & ~Q(pk__in=declared)))
+             .filter(Q(pk__in=dm.TeamMembership.objects.filter(workspace_id=workspace_id).exclude(
+                 status=dm.TeamMembership.Status.INACTIVE).values("user_id"))
+                 | Q(pk__in=dm.Workspace.objects.filter(pk=workspace_id).values("owner_id"))))
+    found = list(users[:2])
+    return found[0] if len(found) == 1 else None
 
 
 def can_manage(user, ticket) -> bool:
@@ -250,11 +291,16 @@ def can_see_internal(user, ticket) -> bool:
     return can_work(user, ticket) or _rbac(user, "ticket.view", ticket.workspace_id)
 
 
+def public_attachments(ticket):
+    """Pièces jointes du fil public : jamais plus visibles que le commentaire qui les porte."""
+    return ticket.attachments.filter(visibility="PUBLIC").exclude(comment__visibility="INTERNAL")
+
+
 def can_download(user, attachment: dm.TicketAttachment) -> bool:
     ticket = attachment.ticket
     if not visible_tickets(user, dm.Ticket.objects.filter(pk=ticket.pk)).exists():
         return False
-    return attachment.visibility == "PUBLIC" or can_see_internal(user, ticket)
+    return public_attachments(ticket).filter(pk=attachment.pk).exists() or can_see_internal(user, ticket)
 
 
 def can_download_path(user, path: str) -> bool:
@@ -430,7 +476,7 @@ def create_from_integration(app: dm.ExternalApplication, data: dict, files=(), i
 
 def _create(app: dm.ExternalApplication, values: dict, *, files=(), source: str, origin: str, actor=None,
             actor_label: str = "", priority: str | None = None, team=None, assignee=None, mailbox=None,
-            attach_external: str = "", attach_visibility: str = "PUBLIC") -> dm.Ticket:
+            attach_external: str = "", attach_visibility: str = "PUBLIC", decision: routing.Decision | None = None) -> dm.Ticket:
     """
     Cœur de création commun aux trois canaux (API, saisie DevFlow, e-mail) :
     numéro et référence uniques (verrou + nouvel essai), SLA, pièces jointes,
@@ -457,9 +503,9 @@ def _create(app: dm.ExternalApplication, values: dict, *, files=(), source: str,
                 log_event(ticket, "created", actor=actor, actor_label=actor_label, origin=origin,
                           new={"status": ticket.status, "source": source}, public=True)
                 if team or assignee:
-                    _set_assignment(ticket, team, assignee, actor=actor, reason="Affectation à la création")
+                    _set_assignment(ticket, team, assignee, actor=actor, reason="Affectation à la création", method=T.Routing.MANUAL)
                 else:
-                    route(ticket, keep_priority=priority is not None)
+                    route(ticket, keep_priority=priority is not None, decision=decision)
                 _announce(ticket, actor)
                 emit(ticket, "ticket.created")
             return ticket
@@ -554,14 +600,6 @@ def add_attachments(ticket, files, *, user, visibility: str) -> list[dm.TicketAt
 
 # ─── Routage ─────────────────────────────────────────────────────────────────
 
-def matching_rule(ticket) -> dm.TicketRoutingRule | None:
-    rules = dm.TicketRoutingRule.objects.filter(workspace_id=ticket.workspace_id, is_active=True).filter(
-        Q(application__isnull=True) | Q(application_id=ticket.application_id),
-        Q(category="") | Q(category=ticket.category), Q(severity="") | Q(severity=ticket.severity),
-    ).select_related("team").order_by("position", "id")
-    return next(iter(rules), None)
-
-
 def pick_agent(team) -> object | None:
     """Agent disponible le moins chargé (tickets ouverts), membre actif éligible de l'équipe."""
     from django.contrib.auth import get_user_model
@@ -574,24 +612,41 @@ def pick_agent(team) -> object | None:
     return next((u for u in users if is_eligible_agent(u, team)), None)
 
 
-def route(ticket, *, actor=None, keep_priority: bool = False) -> None:
-    """Règle de routage (sinon équipe par défaut de l'application), affectation automatique éventuelle."""
-    rule = matching_rule(ticket)
-    team = rule.team if rule else ticket.application.default_team
+def route(ticket, *, actor=None, keep_priority: bool = False, decision: routing.Decision | None = None) -> None:
+    """
+    Affecte le ticket à l'équipe de ``decision`` (e-mail : ``ticketing_routing.plan``) ou,
+    par défaut, de la première règle applicable, sinon à l'équipe par défaut de l'application.
+    """
+    if decision is None:
+        found = routing.find_rule(
+            workspace_id=ticket.workspace_id, application_id=ticket.application_id, text=f"{ticket.title}\n{ticket.description}",
+            sender=ticket.reporter_email, category=ticket.category, severity=ticket.severity)
+        decision = routing.Decision(team=found[0].team, rule=found[0], method=T.Routing.RULE, reason=found[1]) if found else \
+            routing.Decision(team=ticket.application.default_team, method=T.Routing.DEFAULT, reason="Équipe par défaut")
+    rule, team = decision.rule, decision.team
     if rule and not keep_priority and rule.priority_override in dict(T.Priority.choices):
         ticket.priority = rule.priority_override
         apply_sla(ticket, ticket.created_at)
     if not team:
+        triage = decision.method == T.Routing.TRIAGE
+        reason = decision.reason if triage else "Aucune règle ni équipe par défaut"
+        ticket.routing_method, ticket.routing_reason, ticket.routing_confidence = decision.method, reason[:300], decision.confidence
         ticket.save()
-        log_event(ticket, "unassigned_queue", origin="SYSTEM", new={"reason": "Aucune règle ni équipe par défaut"})
+        log_event(ticket, "unassigned_queue", origin="SYSTEM", new={"reason": reason})
+        if triage:  # aucune équipe à prévenir : le propriétaire du workspace trie
+            notify(ticket, {ticket.workspace.owner_id}, f"Ticket {ticket.reference} à trier", ticket.title)
         return
     agent = pick_agent(team) if rule and rule.auto_assign else None
-    _set_assignment(ticket, team, agent, actor=actor, origin="SYSTEM", reason=f"Règle « {rule.name} »" if rule else "Équipe par défaut")
+    _set_assignment(ticket, team, agent, actor=actor, origin="SYSTEM", reason=decision.reason, method=decision.method,
+                    confidence=decision.confidence)
 
 
-def _set_assignment(ticket, team, user, *, actor=None, origin="UI", reason="") -> None:
+def _set_assignment(ticket, team, user, *, actor=None, origin="UI", reason="", method="", confidence=None) -> None:
+    """``method`` vide : l'équipe n'est pas remise en cause, la raison affichée sur le ticket est conservée."""
     old = {"team": ticket.team.name if ticket.team_id else None, "assignee": ticket.assignee_id}
     ticket.team, ticket.assignee = team, user
+    if method:
+        ticket.routing_method, ticket.routing_reason, ticket.routing_confidence = method, reason[:300], confidence
     now = timezone.now()
     if user and ticket.status in (S.NEW, S.QUALIFIED):
         ticket.status, ticket.assigned_at = S.ASSIGNED, now
@@ -600,12 +655,15 @@ def _set_assignment(ticket, team, user, *, actor=None, origin="UI", reason="") -
         ticket.status, ticket.qualified_at = S.QUALIFIED, now
     ticket.save()
     log_event(ticket, "assigned", actor=actor, origin=origin, old=old,
-              new={"team": team.name if team else None, "assignee": user.pk if user else None, "reason": reason}, public=bool(user))
+              new={"team": team.name if team else None, "assignee": user.pk if user else None, "reason": reason,
+                   **({"method": method} if method else {}), **({"confidence": confidence} if confidence is not None else {})},
+              public=bool(user))
     if user:
         notify(ticket, [user.pk], f"Ticket {ticket.reference} vous est affecté", ticket.title)
         emit(ticket, "ticket.assigned")
     elif team:
-        notify(ticket, _team_leads(team), f"Nouveau ticket {ticket.reference} pour {team.name}", ticket.title)
+        title = f"Ticket {ticket.reference} à trier" if method == T.Routing.TRIAGE else f"Nouveau ticket {ticket.reference} pour {team.name}"
+        notify(ticket, _team_leads(team), title, ticket.title)
 
 
 def assign(ticket, *, actor, team_id=None, assignee_id=None) -> dm.Ticket:
@@ -620,12 +678,18 @@ def assign(ticket, *, actor, team_id=None, assignee_id=None) -> dm.Ticket:
     user = get_user_model().objects.filter(pk=assignee_id).first() if assignee_id else None
     if assignee_id and not user:
         raise TicketError("Agent introuvable.")
-    self_take = user is not None and user.pk == actor.pk and team is not None and team.pk == ticket.team_id
-    if not (can_assign(actor, ticket) or (self_take and can_work(actor, ticket))):
+    moved = (team.pk if team else None) != ticket.team_id
+    self_take = user is not None and user.pk == actor.pk and team is not None and not moved
+    transfer = user is None and team is not None and moved  # mauvaise équipe : l'agent la renvoie dans la file d'une autre
+    if not (can_assign(actor, ticket) or ((self_take or transfer) and can_work(actor, ticket))):
         raise TicketError("Vous n'avez pas le droit d'affecter ce ticket.", 403)
     if user and (not team or not is_eligible_agent(user, team)):
         raise TicketError("Cet agent n'est pas un membre actif de l'équipe ou n'a pas de droit sur les tickets.")
-    _set_assignment(ticket, team, user, actor=actor, reason="Affectation manuelle")
+    manual = moved or ticket.routing_method == T.Routing.TRIAGE  # prise en charge depuis la file de tri comprise
+    _set_assignment(ticket, team, user, actor=actor, reason=f"Affectation par {actor.get_full_name() or actor.get_username()}",
+                    method=T.Routing.MANUAL if manual else "")
+    if moved:
+        _announce(ticket, actor)  # la nouvelle équipe est prévenue
     return ticket
 
 
@@ -679,7 +743,7 @@ def transition(ticket, to: str, *, actor=None, origin: str = "UI", note: str = "
     ticket.status = to
     if to == S.WAITING:
         ticket.sla_paused_at = now
-    if to in (S.IN_PROGRESS, S.WAITING, S.RESOLVED) and not ticket.first_response_at and origin not in ("API", "EMAIL"):
+    if to in (S.IN_PROGRESS, S.WAITING, S.RESOLVED) and not ticket.first_response_at and (actor is not None or origin == "SYSTEM"):
         ticket.first_response_at = now
     if to == S.QUALIFIED:
         ticket.qualified_at = ticket.qualified_at or now
@@ -700,10 +764,14 @@ def transition(ticket, to: str, *, actor=None, origin: str = "UI", note: str = "
     ticket.save()
     log_event(ticket, "status_changed", actor=actor, actor_label=actor_label, origin=origin,
               old={"status": old}, new={"status": to, "note": note[:500]}, public=True)
+    note_comment = None
     if note.strip() and to in (S.RESOLVED, S.CANCELLED, S.WAITING):
         note_comment = dm.TicketComment.objects.create(ticket=ticket, author=actor, body=note.strip(), visibility="PUBLIC",
                                                        author_external_name=actor_label if actor is None else "")
-        _email_reply(ticket, note_comment)
+    if ticket.mailbox_id and ticket.reporter_email and (actor is not None or origin == "SYSTEM"):  # jamais en retour d'un e-mail
+        from project.services.ticketing_email import queue_status_update
+
+        queue_status_update(ticket, old, note_comment if actor is not None else None)
     emit(ticket, "ticket.reopened" if reopened else WEBHOOK_FOR.get(to, "ticket.updated"))
     targets = {ticket.assignee_id} - ({actor.pk} if actor else set())
     if targets:
@@ -751,9 +819,11 @@ def add_comment(ticket, *, body: str, visibility: str = "PUBLIC", user=None, ext
     if visibility not in ("PUBLIC", "INTERNAL") or (external and visibility != "PUBLIC"):
         raise TicketError("Visibilité invalide.")
     if user is not None and not can_work(user, ticket) and not (
-            visibility == "PUBLIC" and (can_manage(user, ticket) or ticket.created_by_id == user.pk)):
+            visibility == "PUBLIC" and (can_manage(user, ticket) or is_reporter(user, ticket))):
         raise TicketError("Vous n'avez pas le droit de commenter ce ticket.", 403)
     ext = external or {}
+    # Déclarant qui écrit depuis DevFlow (sans traiter le ticket) : c'est sa réponse, pas celle du support.
+    from_reporter = is_reporter(user, ticket) and not can_work(user, ticket)
     recent = dm.TicketComment.objects.filter(ticket=ticket, body=body, created_at__gte=timezone.now() - timedelta(seconds=60))
     recent = recent.filter(author=user) if user else recent.filter(author__isnull=True, author_external_id=str(ext.get("id") or ""))
     if recent.exists():
@@ -768,19 +838,21 @@ def add_comment(ticket, *, body: str, visibility: str = "PUBLIC", user=None, ext
         for upload in files:
             _store_attachment(ticket, upload, visibility=visibility, user=user,
                               external="" if user else comment.author_external_name or ticket.application.name, comment=comment)
-        if user and visibility == "PUBLIC" and not ticket.first_response_at:
+        if user and visibility == "PUBLIC" and not ticket.first_response_at and not from_reporter:
             ticket.first_response_at = timezone.now()
             ticket.save(update_fields=["first_response_at", "updated_at"])
         log_event(ticket, "commented", actor=user, actor_label="" if user else (ext.get("name") or ticket.application.name),
                   origin=origin or ("UI" if user else "API"), new={"visibility": visibility}, public=visibility == "PUBLIC")
-        if external:  # réponse du déclarant
+        if external or from_reporter:  # réponse du déclarant
             if ticket.status in (S.WAITING, S.RESOLVED):
-                transition(ticket, S.IN_PROGRESS, origin=origin or "API", actor_label=ext.get("name") or ticket.application.name)
-            notify(ticket, {ticket.assignee_id} if ticket.assignee_id else _team_leads(ticket.team),
-                   f"Réponse du déclarant sur {ticket.reference}", body[:200])
-        elif visibility == "PUBLIC":
+                label = (user.get_full_name() or user.get_username()) if from_reporter else ext.get("name") or ticket.application.name
+                transition(ticket, S.IN_PROGRESS, origin=origin or ("UI" if from_reporter else "API"), actor_label=label)
+            recipients = {ticket.assignee_id} if ticket.assignee_id else _team_leads(ticket.team)
+            notify(ticket, recipients or {ticket.workspace.owner_id}, f"Réponse du déclarant sur {ticket.reference}", body[:200])
+        if user and visibility == "PUBLIC":
             emit(ticket, "ticket.commented", {"comment": public_comment(comment)})
-            _email_reply(ticket, comment)
+            if not from_reporter:
+                _email_reply(ticket, comment)
     return comment
 
 
@@ -839,7 +911,7 @@ def sync_from_task(task) -> None:
         return
     for ticket in dm.Ticket.objects.filter(task=task, status__in=[S.ASSIGNED, S.IN_PROGRESS, S.WAITING]):
         transition(ticket, S.RESOLVED, origin="SYSTEM", actor_label="Synchronisation tâche",
-                   note=f"Résolu : tâche liée « {task.title} » terminée.")
+                   note="Le traitement de votre demande est terminé.")  # note publique : jamais le titre de la tâche
 
 
 # ─── Vues publiques (API d'intégration / webhooks) ──────────────────────────
@@ -864,7 +936,7 @@ def public_ticket(ticket: dm.Ticket, *, history: bool = False) -> dict:
         data["events"] = [{"action": e.action, "created_at": e.created_at.isoformat(),
                            "status": (e.new_value or {}).get("status")} for e in ticket.events.filter(is_public=True)]
         data["attachments"] = [{"id": a.pk, "name": a.original_name, "mime_type": a.mime_type, "size": a.size}
-                               for a in ticket.attachments.filter(visibility="PUBLIC")]
+                               for a in public_attachments(ticket)]
     return data
 
 
@@ -906,6 +978,51 @@ def check_slas(now: datetime | None = None) -> dict:
     return stats
 
 
+def _last_activity():
+    """Dernier événement du ticket, hors alertes automatiques (elles ne sont pas un avancement)."""
+    automatic = Q(events__action__in=("sla_warning", "sla_breached")) | Q(events__action="escalated", events__origin="SYSTEM")
+    return Coalesce(Max("events__created_at", filter=~automatic), "created_at")
+
+
+def remind_stale_tickets(now: datetime | None = None) -> int:
+    """
+    Relance pour les tickets ouverts sans activité (« En attente » exclu : il dépend
+    d'une réponse extérieure) : l'agent affecté, sinon le responsable d'équipe, sinon le
+    propriétaire. UNE notification par personne, quel que soit le nombre de tickets,
+    aux heures de service de la politique SLA. ``TICKET_REMINDER_STALE_HOURS=0`` désactive.
+    """
+    now = now or timezone.now()
+    stale_hours = int(getattr(settings, "TICKET_REMINDER_STALE_HOURS", 24))
+    repeat_hours = max(1, int(getattr(settings, "TICKET_REMINDER_REPEAT_HOURS", 24)))
+    if stale_hours <= 0:
+        return 0
+    due = Q(last_reminder_at__isnull=True) | Q(last_reminder_at__lte=now - timedelta(hours=repeat_hours))
+    tickets = (dm.Ticket.objects.filter(due, status__in=[S.NEW, S.QUALIFIED, S.ASSIGNED, S.IN_PROGRESS])
+               .annotate(last_activity=_last_activity()).filter(last_activity__lte=now - timedelta(hours=stale_hours))
+               .select_related("team", "workspace", "sla_policy").order_by("last_activity"))
+    groups: dict[tuple, list] = {}
+    for ticket in tickets:
+        if add_business_minutes(now, 0, ticket.sla_policy) > now:  # hors heures de service
+            continue
+        recipients = {ticket.assignee_id} - {None} or _team_leads(ticket.team) or {ticket.workspace.owner_id}
+        # ``update`` conditionnel : réserve le ticket (deux exécutions simultanées) sans toucher ``updated_at``.
+        if dm.Ticket.objects.filter(due, pk=ticket.pk).update(last_reminder_at=now):
+            for uid in recipients:
+                groups.setdefault((ticket.workspace_id, uid, ticket.assignee_id is not None), []).append(ticket)
+    count = 0
+    for (workspace_id, uid, assigned), stale in groups.items():
+        count += len(stale)
+        if len(stale) == 1:
+            notify(stale[0], {uid}, f"Sans activité : {stale[0].reference}", stale[0].title)
+            continue
+        listed = ", ".join(t.reference for t in stale[:10]) + (f" et {len(stale) - 10} autres" if len(stale) > 10 else "")
+        dm.Notification.objects.create(
+            recipient_id=uid, workspace_id=workspace_id, notification_type=dm.Notification.NotificationType.SYSTEM,
+            title=f"{len(stale)} tickets sans activité" + ("" if assigned else ", sans agent"), body=listed[:500],
+            url=f"/tickets/list/?open=1&assignee={'me' if assigned else 'none'}", metadata={"kind": "ticket_reminder"})
+    return count
+
+
 def purge_personal_data(now: datetime | None = None) -> int:
     """Conservation configurable : anonymise le déclarant des tickets clôturés au-delà de ``retention_days``."""
     now = now or timezone.now()
@@ -913,6 +1030,6 @@ def purge_personal_data(now: datetime | None = None) -> int:
     for app in dm.ExternalApplication.objects.filter(retention_days__isnull=False):
         count += dm.Ticket.objects.filter(application=app, status__in=[S.CLOSED, S.CANCELLED],
                                           updated_at__lt=now - timedelta(days=app.retention_days)).exclude(
-            reporter_name="", reporter_email="", reporter_external_id="").update(
-            reporter_name="", reporter_email="", reporter_external_id="", metadata={})
+            reporter_name="", reporter_email="", reporter_external_id="", public_token_hash="").update(
+            reporter_name="", reporter_email="", reporter_external_id="", reporter_user=None, public_token_hash="", metadata={})
     return count

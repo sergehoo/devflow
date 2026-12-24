@@ -14,7 +14,8 @@ from project.services import ticketing as svc
 
 FIELDS = (
     (dm.ExternalApplication, ("secret_encrypted",)),
-    (dm.TicketMailbox, ("imap_password_encrypted", "smtp_password_encrypted", "webhook_secret_encrypted")),
+    (dm.TicketMailbox, ("imap_password_encrypted", "smtp_password_encrypted", "webhook_secret_encrypted",
+                        "oauth_client_secret_encrypted")),
 )
 
 

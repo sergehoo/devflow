@@ -7,7 +7,7 @@ import { PageHeader } from "@/components/layout/page";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
-import { Field, Input, Select } from "@/components/ui/input";
+import { Field, Input, Select, Textarea } from "@/components/ui/input";
 import { useMe } from "@/features/auth/api";
 import { WidgetHeader } from "@/features/dashboard/widgets";
 import { formatDateTime } from "@/lib/format";
@@ -17,7 +17,7 @@ import {
   useConfigDelete, useConfigList, useConfigSave, useDeliveries, useWorkspaceOptions, type ExternalApp, type RoutingRule, type SlaPolicy,
 } from "./api";
 import { CollectionModesDialog } from "./CollectionModesDialog";
-import { CATEGORIES, PRIORITIES, SEVERITIES, WEBHOOK_EVENTS } from "./constants";
+import { CATEGORIES, PRIORITIES, SEVERITIES, WEBHOOK_EVENTS, splitSenders, splitWords } from "./constants";
 
 type Option = { id: number; name: string };
 
@@ -267,14 +267,22 @@ function RuleForm({ rule, workspace, onDone }: { rule: Partial<RoutingRule>; wor
   const apps = useConfigList<ExternalApp>("ticket-applications", workspace);
   const save = useConfigSave<RoutingRule>("ticket-routing-rules");
   const [f, setF] = useState<Partial<RoutingRule>>({ workspace, category: "", severity: "", priority_override: "", position: 100, is_active: true, auto_assign: false, ...rule });
+  const [keywords, setKeywords] = useState((rule.keywords ?? []).join(", "));
+  const [senders, setSenders] = useState((rule.senders ?? []).join(", "));
   const set = (p: Partial<RoutingRule>) => setF((x) => ({ ...x, ...p }));
   return (
     <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => {
       e.preventDefault();
-      save.mutate(f, { onSuccess: () => { toast.success("Règle enregistrée."); onDone(); }, onError: (err) => toast.error(err.message) });
+      save.mutate({ ...f, keywords: splitWords(keywords), senders: splitSenders(senders) }, { onSuccess: () => { toast.success("Règle enregistrée."); onDone(); }, onError: (err) => toast.error(err.message) });
     }}>
       <Field id="rule-name" label="Nom"><Input id="rule-name" required value={f.name ?? ""} onChange={(e) => set({ name: e.target.value })} /></Field>
       <Field id="rule-position" label="Ordre d'évaluation"><Input id="rule-position" type="number" min={0} value={f.position ?? 100} onChange={(e) => set({ position: Number(e.target.value) })} /></Field>
+      <Field id="rule-keywords" label="Mots-clés (l'un d'eux suffit)" hint="Séparés par des virgules. Accents et majuscules ignorés ; « factur* » couvre facture et facturation.">
+        <Textarea id="rule-keywords" rows={2} value={keywords} onChange={(e) => setKeywords(e.target.value)} placeholder="facture, avoir, bon de commande" />
+      </Field>
+      <Field id="rule-senders" label="Expéditeurs ou domaines" hint="Adresses ou domaines, séparés par des virgules (ex. client.com).">
+        <Textarea id="rule-senders" rows={2} value={senders} onChange={(e) => setSenders(e.target.value)} />
+      </Field>
       <Field id="rule-app" label="Application">
         <Select id="rule-app" value={f.application ?? ""} onChange={(e) => set({ application: numberField(e.target.value) })}>
           <option value="">Toutes</option>{(apps.data?.results ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
@@ -400,13 +408,13 @@ export function SupportSettingsPage() {
   const del = (m: typeof removeRule, id: number) => m.mutate(id, { onSuccess: () => toast.success("Supprimé."), onError: (e) => toast.error(e.message) });
   return (
     <div className="space-y-5">
-      <Header title="Routage & SLA" description="Application + catégorie + gravité → équipe ; délais de service, heures ouvrées et escalade."
+      <Header title="Routage & SLA" description="Mots-clés, expéditeur, application, catégorie ou gravité → équipe ; délais de service, heures ouvrées et escalade."
         action={admin && <Button asChild variant="outline" size="sm"><Link to="/tickets/email">Canaux e-mail</Link></Button>} />
       <Card className="p-5 sm:p-6">
         <WidgetHeader title="Règles de routage" meta="évaluées par ordre croissant, première règle applicable"
           action={admin && <Button size="sm" onClick={() => setRule({})}><Plus />Règle</Button>} />
         {rules.isPending ? <p className="mt-3 text-sm text-muted-foreground">Chargement…</p> : !rules.data?.results.length ? (
-          <p className="mt-3 text-sm text-muted-foreground">Aucune règle : les tickets vont à l'équipe par défaut de l'application, sinon en file non assignée.</p>
+          <p className="mt-3 text-sm text-muted-foreground">Aucune règle : les tickets vont à l'équipe par défaut de l'application ; les e-mails sont classés d'après leur contenu, sinon placés en file de tri.</p>
         ) : (
           <ul className="mt-3 divide-y text-sm">
             {rules.data.results.map((r) => (
@@ -414,6 +422,8 @@ export function SupportSettingsPage() {
                 <span className="w-10 text-xs text-muted-foreground">#{r.position}</span>
                 <span className="font-medium">{r.name}</span>
                 <span className="text-xs text-muted-foreground">
+                  {r.keywords.length > 0 && <>mots-clés : {r.keywords.slice(0, 6).join(", ")}{r.keywords.length > 6 ? ` +${r.keywords.length - 6}` : ""} · </>}
+                  {r.senders.length > 0 && <>expéditeurs : {r.senders.slice(0, 3).join(", ")}{r.senders.length > 3 ? ` +${r.senders.length - 3}` : ""} · </>}
                   {name(apps.data?.results ?? [], r.application)} · {CATEGORIES.find((c) => c.value === r.category)?.label ?? "toutes catégories"} · {SEVERITIES.find((s) => s.value === r.severity)?.label ?? "toutes gravités"} → <strong>{name(teams, r.team)}</strong>
                   {r.auto_assign ? " · affectation auto" : ""}{r.priority_override ? ` · ${r.priority_override}` : ""}{r.is_active ? "" : " · inactive"}
                 </span>

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmailChannelsPage } from "@/features/tickets/EmailChannelsPage";
-import { ApplicationsPage } from "@/features/tickets/SupportAdminPages";
+import { ApplicationsPage, SupportSettingsPage } from "@/features/tickets/SupportAdminPages";
 import { TicketDetailPage } from "@/features/tickets/TicketDetailPage";
 import { TicketCenterPage, TicketsPage } from "@/features/tickets/TicketsPages";
 import { ReportProblemWidget } from "@/widget/ReportProblemWidget";
@@ -219,10 +219,20 @@ describe("Canal e-mail", () => {
     id: 4, workspace: 1, application: 1, project: null, name: "Support client", address: "support@alpha.test", from_name: "", is_active: true,
     inbound: "IMAP", imap_host: "imap.alpha.test", imap_port: 993, imap_security: "SSL", imap_username: "support", imap_folder: "INBOX",
     has_imap_password: true, smtp_host: "", smtp_port: 465, smtp_security: "SSL", smtp_username: "", has_smtp_password: false,
-    auto_acknowledge: true, default_category: "QUESTION", allowed_domains: [], blocked_senders: [], max_attachment_mb: 10,
+    auto_acknowledge: true, notify_status: true, default_category: "QUESTION", allowed_domains: [], blocked_senders: [], max_attachment_mb: 10,
     inbound_key: "mbx_1", webhook_url: "https://x/api/v1/integrations/mail/mbx_1/", last_sync_at: "2026-11-10T08:00:00Z",
     last_success_at: "2026-11-09T08:00:00Z", last_error: "error: [AUTHENTICATIONFAILED] invalid ***", last_error_at: "2026-11-10T08:00:00Z",
     consecutive_failures: 3, stats: { PROCESSED: 4, REJECTED: 1 }, created_at: "2026-11-01T08:00:00Z",
+    auth_method: "PASSWORD", oauth_tenant: "", oauth_client_id: "", has_oauth_client_secret: false, import_since: null, triage_team: 5,
+    ai_routing: true, ai_min_confidence: 70, ai_providers: ["deepseek"],
+  };
+  const ADMIN = {
+    "auth/me/": ME, "ticket-applications/": page([{ id: 1, name: "Portail client" }]), "projects/": page([]),
+    "teams/": page([{ id: 2, name: "Support N1" }, { id: 5, name: "Accueil support" }]),
+  };
+  const sent = (spy: ReturnType<typeof mockApi>, method: string, path: string) => {
+    const call = spy.mock.calls.find(([u, i]) => String(u).includes(path) && i?.method === method);
+    return call ? JSON.parse(String(call[1]!.body)) as Record<string, unknown> : null;
   };
 
   it("administration : supervision, test de connexion et file des messages rejetés", async () => {
@@ -246,6 +256,125 @@ describe("Canal e-mail", () => {
     expect(await screen.findByText("Expéditeur non autorisé pour TCK-00001.")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Retraiter/ }));
     await waitFor(() => expect(spy.mock.calls.some(([u, i]) => String(u).includes("messages/8/reprocess/") && i?.method === "POST")).toBe(true));
+  });
+
+  it("nouvelle boîte Microsoft 365 : serveurs préremplis, secret client et choix de l'IA", async () => {
+    const spy = mockApi({ ...ADMIN, "ticket-mailboxes/": page([]), "POST ticket-mailboxes/": { ...BOX, id: 9 } });
+    renderPage(<EmailChannelsPage />);
+    await userEvent.click(await screen.findByRole("button", { name: /Nouvelle boîte/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.type(dialog.getByLabelText("Nom"), "Support");
+    await userEvent.type(dialog.getByLabelText("Adresse de support"), "support@alpha.test");
+    await userEvent.selectOptions(await dialog.findByLabelText("Application associée"), await dialog.findByRole("option", { name: "Portail client" }));
+    expect(dialog.getByLabelText("Mot de passe", { selector: "#mb-ipass" })).toBeInTheDocument();
+    await userEvent.selectOptions(dialog.getByLabelText("Connexion au serveur"), "OAUTH2");
+    expect(dialog.queryByLabelText("Mot de passe", { selector: "#mb-ipass" })).not.toBeInTheDocument();
+    expect(dialog.getByLabelText("Serveur", { selector: "#mb-ihost" })).toHaveValue("outlook.office365.com");
+    await userEvent.type(dialog.getByLabelText("ID de l'annuaire (locataire)"), "alpha.test");
+    await userEvent.type(dialog.getByLabelText("ID d'application (client)"), "11111111-2222-3333-4444-555555555555");
+    const secret = dialog.getByLabelText("Secret client (valeur)");
+    expect(secret).toHaveAttribute("type", "password");
+    await userEvent.type(secret, "valeur-secrete");
+    // Envoi du contenu à un tiers : annoncé, et désactivable.
+    expect(dialog.getByText(/envoyés à un service externe/)).toHaveTextContent("DeepSeek par défaut");
+    await userEvent.click(dialog.getByRole("checkbox", { name: /Classer par IA/ }));
+    expect(dialog.getByText(/aucun contenu d'e-mail n'est envoyé/)).toBeInTheDocument();
+    const follow = dialog.getByRole("checkbox", { name: /Prévenir le déclarant/ });
+    expect(follow).toBeChecked();
+    await userEvent.click(follow);
+    await userEvent.selectOptions(dialog.getByLabelText("File de tri"), await dialog.findByRole("option", { name: "Accueil support" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Créer la boîte" }));
+    await waitFor(() => expect(sent(spy, "POST", "ticket-mailboxes/")).not.toBeNull());
+    const body = sent(spy, "POST", "ticket-mailboxes/")!;
+    expect(body).toMatchObject({ auth_method: "OAUTH2", smtp_host: "smtp.office365.com", smtp_port: 587, smtp_security: "STARTTLS",
+      oauth_client_secret: "valeur-secrete", ai_routing: false, triage_team: 5, auto_acknowledge: true, notify_status: false });
+    expect(body).not.toHaveProperty("import_since"); // l'historique n'est repris que sur demande
+    expect(body).not.toHaveProperty("imap_password");
+  });
+
+  it("modification : secrets conservés, fournisseur d'IA et file de tri affichés", async () => {
+    const spy = mockApi({
+      ...ADMIN, "PATCH ticket-mailboxes/4/": BOX,
+      "ticket-mailboxes/4/messages/": page([
+        { id: 1, direction: "IN", kind: "NEW_TICKET", kind_label: "Nouveau ticket", status: "PROCESSED", status_label: "Traité", from: "a@x.test", from_name: "",
+          to: "", subject: "Bonjour", reason: "", size: 9, attempt: 1, created_at: "2026-11-10T08:00:00Z", processed_at: null, can_reprocess: false,
+          ticket: { id: 3, reference: "TCK-00003", team: "Accueil support", routing: { method: "TRIAGE", label: "À trier", reason: "", confidence: null } } },
+        { id: 2, direction: "IN", kind: "NEW_TICKET", kind_label: "Nouveau ticket", status: "PROCESSED", status_label: "Traité", from: "b@x.test", from_name: "",
+          to: "", subject: "Facture", reason: "", size: 9, attempt: 1, created_at: "2026-11-10T08:00:00Z", processed_at: null, can_reprocess: false,
+          ticket: { id: 4, reference: "TCK-00004", team: "Support N1", routing: { method: "RULE", label: "Règle", reason: "", confidence: null } } }]),
+      "ticket-mailboxes/": page([BOX]),
+    });
+    renderPage(<EmailChannelsPage />);
+    expect(await screen.findByText(/IA deepseek \(≥ 70 %\), sinon file de tri Accueil support/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Messages/ }));
+    expect(await screen.findByText("→ à trier (Accueil support)")).toBeInTheDocument();
+    expect(screen.getByText(/→ Support N1/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Modifier/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/envoyés à un service externe/)).toHaveTextContent("(deepseek)");
+    expect(dialog.queryByRole("checkbox", { name: /messages déjà présents/ })).not.toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "Enregistrer" }));
+    await waitFor(() => expect(sent(spy, "PATCH", "ticket-mailboxes/4/")).not.toBeNull());
+    expect(sent(spy, "PATCH", "ticket-mailboxes/4/")).not.toHaveProperty("imap_password");
+  });
+
+  it("règle de routage par mots-clés et expéditeurs", async () => {
+    const spy = mockApi({
+      ...ADMIN, "ticket-sla-policies/": page([]), "POST ticket-routing-rules/": { id: 2 },
+      "ticket-routing-rules/": page([{ id: 1, workspace: 1, name: "Accès", application: null, category: "ACCESS", severity: "", keywords: ["mot de passe", "vpn"],
+        senders: ["client.com"], team: 2, auto_assign: false, priority_override: "", position: 5, is_active: true }]),
+    });
+    renderPage(<SupportSettingsPage />);
+    expect(await screen.findByText(/mots-clés : mot de passe, vpn · expéditeurs : client\.com/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^Règle$/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.type(dialog.getByLabelText("Nom"), "Factures");
+    await userEvent.type(dialog.getByLabelText(/Mots-clés/), "factur*, bon de commande{enter} avoir ,");
+    await userEvent.type(dialog.getByLabelText("Expéditeurs ou domaines"), "Compta@Acme.test client.com");
+    await userEvent.selectOptions(dialog.getByLabelText("Équipe responsable"), await dialog.findByRole("option", { name: "Support N1" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Enregistrer" }));
+    await waitFor(() => expect(sent(spy, "POST", "ticket-routing-rules/")).toMatchObject({
+      name: "Factures", team: 2, keywords: ["factur*", "bon de commande", "avoir"], senders: ["compta@acme.test", "client.com"] }));
+  });
+
+  it("fiche : ticket à trier, raison de l'affectation, expéditeur non authentifié et pièces refusées", async () => {
+    mockApi({ "auth/me/": ME, "tickets/3/assignable/": { teams: [{ id: 2, name: "Support N1" }], team: 2, agents: [] }, "tickets/3/": {
+      ...EMAIL_DETAIL, reporter_user: { id: 8, name: "Awa K." },
+      routing: { method: "TRIAGE", label: "À trier", reason: "IA peu sûre : suggestion « Facturation » à 55 %.", confidence: 55 },
+      metadata: { email: { sender_unverified: true, skipped_attachments: ["virus.exe"] } },
+      events: [{ id: 5, action: "assigned", actor: "", origin: "SYSTEM", old: null, new: { team: "Support N1", reason: "Règle « Paiements »" }, public: false, created_at: "2026-11-09T08:00:00Z" }],
+    } });
+    renderPage(<TicketDetailPage />, "/tickets/3", "/tickets/:id");
+    expect(await screen.findByRole("status")).toHaveTextContent("Ticket à trier. IA peu sûre : suggestion « Facturation » à 55 %.");
+    expect(screen.getByText("Expéditeur non authentifié.")).toBeInTheDocument();
+    expect(screen.getByText("Refusées à la réception : virus.exe")).toBeInTheDocument();
+    expect(screen.getByText(/À trier · confiance 55 %/)).toBeInTheDocument();
+    expect(screen.getByText("Règle « Paiements »")).toBeInTheDocument();
+    expect(screen.getByText("Awa K.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Choisir l'équipe" }));
+    expect(await screen.findByRole("dialog", { name: "Affecter le ticket" })).toBeInTheDocument();
+  });
+
+  it("agent sans droit d'affectation : transfert dans la file d'une autre équipe seulement", async () => {
+    const spy = mockApi({
+      "auth/me/": ME, "tickets/3/assignable/": { teams: [{ id: 2, name: "Support N1" }, { id: 6, name: "Facturation" }], team: 2, agents: [{ id: 9, name: "Ana B." }] },
+      "POST tickets/3/assign/": DETAIL, "tickets/3/": { ...DETAIL, routing: null, reporter_user: null, rights: { manage: false, assign: false, work: true, reply: true } },
+    });
+    renderPage(<TicketDetailPage />, "/tickets/3", "/tickets/:id");
+    await userEvent.click(await screen.findByRole("button", { name: /Affecter/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByLabelText(/Agent/)).toBeEnabled();
+    await userEvent.selectOptions(dialog.getByLabelText("Équipe"), await dialog.findByRole("option", { name: "Facturation" }));
+    expect(dialog.getByLabelText(/Agent/)).toBeDisabled();
+    await userEvent.click(dialog.getByRole("button", { name: "Transférer" }));
+    await waitFor(() => expect(sent(spy, "POST", "tickets/3/assign/")).toEqual({ team: 6, assignee: null }));
+  });
+
+  it("liste : filtre « À trier » transmis à l'API", async () => {
+    const spy = mockApi({ "auth/me/": ME, "tickets/": page([ROW]), "ticket-applications/": page([]) });
+    renderPage(<TicketsPage />, "/tickets/list");
+    await userEvent.selectOptions(await screen.findByLabelText("Affectation"), "À trier");
+    await waitFor(() => expect(spy.mock.calls.some(([u]) => String(u).includes("assignee=triage"))).toBe(true));
   });
 
   it("réservé aux administrateurs du support", async () => {

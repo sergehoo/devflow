@@ -1,0 +1,1 @@
+{% for file in files %}<button form="download" class="download" type="submit" name="attachment" value="{{ file.id }}">Télécharger {{ file.name }} ({{ file.size|filesizeformat }})</button>{% endfor %}

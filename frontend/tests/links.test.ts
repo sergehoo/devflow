@@ -24,6 +24,10 @@ describe("resolveLegacyLink", () => {
     expect(resolveLegacyLink("/pilotage/suivi/")).toEqual({ kind: "app", to: "/pilotage/suivi" });
     expect(resolveLegacyLink("/pilotage/suivi/?late=1&x=2")).toEqual({ kind: "app", to: "/pilotage/suivi?late=1" });
   });
+  it("opens ticket notifications in React, keeping the reminder filters", () => {
+    expect(resolveLegacyLink("/tickets/7/")).toEqual({ kind: "app", to: "/tickets/7" });
+    expect(resolveLegacyLink("/tickets/list/?open=1&assignee=me&x=2")).toEqual({ kind: "app", to: "/tickets/list?open=1&assignee=me" });
+  });
   it("refuses external or protocol-relative URLs (no open redirect)", () => {
     expect(resolveLegacyLink("https://evil.test/")).toBeNull();
     expect(resolveLegacyLink("//evil.test/x")).toBeNull();

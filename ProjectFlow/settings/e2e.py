@@ -33,6 +33,7 @@ CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
 EMAIL_BACKEND = "django.core.mail.backends.filebased.EmailBackend"
 EMAIL_FILE_PATH = str(E2E_STATE / "mail")
 DEFAULT_FROM_EMAIL = "support@devflow.test"
+SITE_URL = "http://127.0.0.1:5180"  # liens des e-mails (page de suivi /support/suivi/)
 
 # Récepteur de webhooks et serveurs de messagerie de test sur 127.0.0.1.
 TICKET_WEBHOOK_ALLOW_PRIVATE = True

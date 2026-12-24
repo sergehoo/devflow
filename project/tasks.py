@@ -1138,6 +1138,13 @@ def retry_ticket_emails_task() -> int:
     return retry_due()
 
 
+@shared_task
+def remind_stale_tickets_task() -> int:
+    from project.services.ticketing import remind_stale_tickets
+
+    return remind_stale_tickets()
+
+
 # ---------------------------------------------------------------------------
 # Suivi Pôle Développement
 # ---------------------------------------------------------------------------
