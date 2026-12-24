@@ -300,6 +300,9 @@ class TrackingFixture(RawApiFixture):
         return {row["title"] for row in response.json()["rows"]}
 
     def export(self, user=None, **params):
+        # Ces tests portent sur la feuille « PROJET » historique ; le classeur v2 (défaut) est
+        # couvert par ``tests_tracking_portfolio``.
+        params.setdefault("layout", "direction")
         return self.api(user or self.pm).get("/api/v1/tracking/export/", params)
 
     def sheet(self, user=None, **params):
@@ -1075,8 +1078,8 @@ class TrackingSelectionExportTests(TrackingFixture):
         self.assertEqual(response.status_code, 200, response.content)
         return {p["name"]: p for p in response.json()["projects"]}
 
-    def post(self, projects, period=None, mode="full", user=None):
-        body = {"projects": projects, "period": period or self.MARCH, "mode": mode}
+    def post(self, projects, period=None, mode="full", user=None, layout="direction"):
+        body = {"projects": projects, "period": period or self.MARCH, "mode": mode, "layout": layout}
         return self.api(user or self.pm).post(self.URL, body, format="json")
 
     def workbook(self, *args, **kwargs):

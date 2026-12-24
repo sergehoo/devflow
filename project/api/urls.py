@@ -354,6 +354,7 @@ urlpatterns += [
     path("tracking/export/projects/", _trk.TrackingExportProjectsView.as_view(), name="api-tracking-export-projects"),
     path("tracking/brief/", _trk.TrackingBriefView.as_view(), name="api-tracking-brief"),
     path("tracking/projects/<int:pk>/", _trk.TrackingProjectView.as_view(), name="api-tracking-project"),
+    path("tracking/alerts/<str:kind>/<int:pk>/", _trk.TrackingAlertView.as_view(), name="api-tracking-alert"),
     path("tracking/imports/", _trk.TrackingImportListView.as_view(), name="api-tracking-import-list"),
     path("tracking/imports/<int:pk>/", _trk.TrackingImportDetailView.as_view(), name="api-tracking-import-detail"),
     path("tracking/imports/<int:pk>/analyze/", _trk.TrackingImportActionView.as_view(action="analyze"),

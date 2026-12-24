@@ -1,8 +1,16 @@
 """
 Import du classeur « Suivi Pôle Développement ».
 
-Le classeur porte deux blocs de mêmes colonnes dans une feuille : les projets,
-puis les tâches / activités. Ce module :
+Deux formats sont reconnus :
+
+* historique : une feuille, deux blocs de mêmes colonnes (projets, puis tâches /
+  activités), actions et alertes en cellules multilignes ;
+* v2 (« classeur de suivi ») : onglets Portefeuille (une ligne par projet P.. ou
+  tâche T.., un porteur, des participants), Actions (une ligne par action menée ou
+  à mener, rattachée par sa Réf.) et Alertes (registre ouvert / levé). Les colonnes
+  calculées (compteurs, santé, contrôles…) sont ignorées : DevFlow les recalcule.
+
+Ce module :
 
   * ``parse_workbook``   lit le fichier sans interpréter ce qui est ambigu ;
   * ``analyze``          rapproche chaque ligne des objets DevFlow existants et
@@ -79,6 +87,30 @@ FIELD_LABELS = {
     "done": "Actions menées", "next": "Actions à venir", "alert": "Alerte / décision",
     "start": "Date de début", "end": "Date de fin prévue", "progress": "Avancement", "status": "Statut",
 }
+
+# Classeur v2 : en-têtes exacts (clé normalisée) → champ. Les colonnes calculées sont absentes.
+FORMAT_LEGACY, FORMAT_PORTFOLIO = "direction", "portfolio"
+PORTFOLIO_HEADERS = {
+    "ref": "ref", "reference": "ref", "type": "type",
+    "entite": "company", "entites": "company", "entreprise": "company",
+    "projet tache": "title", "projet": "title", "tache": "title", "intitule": "title",
+    "porteur": "owner", "participants": "participants", "participant": "participants",
+    "interlocuteur s": "contact", "interlocuteur": "contact", "interlocuteurs": "contact",
+    "date debut": "start", "date de debut": "start", "date fin prevue": "end", "date de fin prevue": "end",
+    "avancement": "progress", "statut": "status", "commentaire": "comment",
+}
+ACTION_HEADERS = {
+    "n": "number", "ref": "ref", "reference": "ref", "categorie": "category", "action": "text",
+    "date debut": "start", "date de debut": "start", "echeance saisie": "due", "echeance": "due",
+    "realisee": "done",
+}
+ALERT_HEADERS = {
+    "n": "number", "ref": "ref", "reference": "ref", "alerte point bloquant": "text", "alerte": "text",
+    "decision action attendue": "expected", "decision attendue": "expected",
+    "responsable decision": "decision_owner", "date signalement": "reported", "statut alerte": "status",
+    "date levee": "resolved",
+}
+FALLBACK_REF = re.compile(r"^([PT])-(\d{1,12})$")  # « P-12 » : référence générée par l'export DevFlow
 
 
 class TrackingImportError(Exception):
@@ -439,16 +471,215 @@ def _parse_row(ws, r, cols, section) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Classeur v2 : Portefeuille + Actions + Alertes
+# ---------------------------------------------------------------------------
+HEADER_SCAN_ROWS = 15
+
+
+def _exact_header(ws, mapping, required) -> tuple[int, dict] | None:
+    """Première ligne (parmi les 15 premières) dont les en-têtes exacts couvrent ``required``."""
+    for cells in ws.iter_rows(min_row=1, max_row=min(ws.max_row, HEADER_SCAN_ROWS)):
+        cols: dict[str, int] = {}
+        for cell in cells:
+            field = mapping.get(key(cell.value)) if isinstance(cell.value, str) else None
+            if field and field not in cols:
+                cols[field] = cell.column
+        if required <= set(cols):
+            return cells[0].row, cols
+    return None
+
+
+def find_portfolio(workbook) -> dict | None:
+    """Onglets du classeur v2 : ``{"portfolio": (ws, ligne, colonnes), "actions": …, "alerts": …}``."""
+    found = {}
+    for ws in workbook.worksheets:
+        if "portfolio" not in found:
+            hit = _exact_header(ws, PORTFOLIO_HEADERS, {"ref", "title", "owner", "status"})
+            if hit and ({"participants", "type"} & set(hit[1])):
+                found["portfolio"] = (ws, *hit)
+                continue
+        if "actions" not in found:
+            hit = _exact_header(ws, ACTION_HEADERS, {"ref", "category", "text"})
+            if hit:
+                found["actions"] = (ws, *hit)
+                continue
+        if "alerts" not in found:
+            hit = _exact_header(ws, ALERT_HEADERS, {"ref", "text", "status"})
+            if hit:
+                found["alerts"] = (ws, *hit)
+    return found if "portfolio" in found else None
+
+
+def _first_date(value):
+    parsed = parse_dates(value)
+    return (parsed["dates"][0] if parsed["dates"] else None), parsed["invalid"]
+
+
+def _portfolio_progress(cell) -> dict | None:
+    """Avancement du portefeuille : fraction dans une cellule au format % (0,85 → 85 %), sans ambiguïté."""
+    value, fmt = cell.value, str(cell.number_format or "")
+    percent = "%" in re.sub(r'"[^"]*"|\\.', "", fmt)
+    if percent and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1:
+        return {"value": round(value * 100), "ambiguity": None, "warning": ""}
+    return None
+
+
+def _parse_portfolio(found) -> dict:
+    ws, header_row, cols = found["portfolio"]
+    legacy_cols = {f: c for f, c in cols.items() if f in ("company", "title", "owner", "contact", "start", "end",
+                                                          "progress", "status")}
+    rows, by_ref, extra_warnings = [], {}, []
+    for r in range(header_row + 1, ws.max_row + 1):
+        ref = _text(ws.cell(row=r, column=cols["ref"]).value).strip()
+        title_cell = ws.cell(row=r, column=cols["title"]).value
+        if not ref and (title_cell is None or not str(title_cell).strip()):
+            continue
+        kind = key(ws.cell(row=r, column=cols["type"]).value) if "type" in cols else ""
+        if kind.startswith("projet"):
+            section = PROJECTS
+        elif kind.startswith("tache") or kind.startswith("activite"):
+            section = TASKS
+        else:
+            section = TASKS if ref[:1].upper() == "T" else PROJECTS
+        row = _parse_row(ws, r, legacy_cols, section)
+        if "progress" in cols:
+            fixed = _portfolio_progress(ws.cell(row=r, column=cols["progress"]))
+            if fixed:
+                value = row["progress"] = fixed["value"]
+                row["ambiguities"] = [a for a in row["ambiguities"] if a["field"] != "progress"]
+                row["warnings"] = [w for w in row["warnings"] if w["field"] != "progress"]
+                if row["status_key"] == "realise" and value < 100:
+                    row["warnings"].append({"row": row["id"], "line": r, "field": "progress", "code": "status_progress",
+                                            "message": f"Statut « réalisé » avec un avancement de {value} %."})
+                if row["status_key"] == "en_cours" and value == 100:
+                    row["warnings"].append({"row": row["id"], "line": r, "field": "progress", "code": "status_progress",
+                                            "message": "Avancement de 100 % avec un statut « En cours »."})
+        row["ref"] = ref
+        row["raw"]["ref"] = ref
+        # Entité du classeur v2 : UNE valeur de la liste des Paramètres (« KRE / ARTEMIS » n'est pas
+        # deux entreprises), contrairement à l'ancien classeur où la cellule en listait plusieurs.
+        entity = re.sub(r"\s+", " ", row["raw"].get("company", "")).strip()
+        row["companies"] = [_clip(entity, 60)] if entity else []
+        row["warnings"] = [w for w in row["warnings"] if w["code"] != "ambiguous_company"]
+        row["participants"] = split_people(ws.cell(row=r, column=cols["participants"]).value) \
+            if "participants" in cols else []
+        row["comment"] = _text(ws.cell(row=r, column=cols["comment"]).value).strip() if "comment" in cols else ""
+        if len(row["owners"]) > 1:
+            row["warnings"].append({"row": row["id"], "line": r, "field": "owner", "code": "several_owners",
+                                    "message": "Un seul porteur attendu : le premier devient le responsable."})
+        if ref:
+            if key(ref) in by_ref:
+                row["warnings"].append({"row": row["id"], "line": r, "field": "ref", "code": "duplicate_ref",
+                                        "message": f"Référence « {ref} » en double dans le portefeuille."})
+            else:
+                by_ref[key(ref)] = row
+        rows.append(row)
+
+    def orphan(sheet, r, ref, what):
+        extra_warnings.append({"row": f"{sheet}{r}", "line": r, "field": "ref", "code": "unknown_ref",
+                               "message": f"{sheet}, ligne {r} : référence « {ref or '—'} » inconnue du "
+                                          f"portefeuille ({what} ignorée)."})
+
+    sources = {"portfolio": {"sheet": ws.title, "header_row": header_row, "rows": len(rows)}}
+    if "actions" in found:
+        ws_a, header_a, cols_a = found["actions"]
+        kept = 0
+        for r in range(header_a + 1, ws_a.max_row + 1):
+            text = re.sub(r"\s+", " ", _text(ws_a.cell(row=r, column=cols_a["text"]).value)).strip()
+            if not text:
+                continue
+            ref = _text(ws_a.cell(row=r, column=cols_a["ref"]).value).strip()
+            row = by_ref.get(key(ref))
+            if row is None:
+                orphan(ws_a.title, r, ref, "action")
+                continue
+            category = key(ws_a.cell(row=r, column=cols_a["category"]).value)
+            start, bad_start = _first_date(ws_a.cell(row=r, column=cols_a["start"]).value) if "start" in cols_a else (None, [])
+            due, bad_due = _first_date(ws_a.cell(row=r, column=cols_a["due"]).value) if "due" in cols_a else (None, [])
+            for bad in (*bad_start, *bad_due):
+                row["warnings"].append({"row": row["id"], "line": r, "field": "next", "code": "invalid_date",
+                                        "message": f"{ws_a.title}, ligne {r} : date illisible « {bad} »."})
+            done_flag = key(ws_a.cell(row=r, column=cols_a["done"]).value) == "oui" if "done" in cols_a else False
+            if category.startswith("menee") or category == "realisee":
+                row["done"].append({"id": f"{row['id']}:d{len(row['done'])}", "text": text, "date": due or start,
+                                    "line": r})
+            else:
+                if category and not category.startswith("a mener"):
+                    row["warnings"].append({"row": row["id"], "line": r, "field": "next", "code": "unknown_category",
+                                            "message": f"{ws_a.title}, ligne {r} : catégorie « {category} » "
+                                                       "inconnue, action traitée « à mener »."})
+                if start and due and due < start:
+                    row["warnings"].append({"row": row["id"], "line": r, "field": "next", "code": "date_order",
+                                            "message": f"{ws_a.title}, ligne {r} : échéance antérieure au début."})
+                row["next"].append({"id": f"{row['id']}:n{len(row['next'])}", "text": text, "start": start,
+                                    "due": due, "done": done_flag, "line": r})
+            kept += 1
+        sources["actions"] = {"sheet": ws_a.title, "header_row": header_a, "rows": kept}
+    if "alerts" in found:
+        ws_l, header_l, cols_l = found["alerts"]
+        kept = 0
+        for r in range(header_l + 1, ws_l.max_row + 1):
+            text = re.sub(r"\s+", " ", _text(ws_l.cell(row=r, column=cols_l["text"]).value)).strip()
+            if not text:
+                continue
+            ref = _text(ws_l.cell(row=r, column=cols_l["ref"]).value).strip()
+            row = by_ref.get(key(ref))
+            if row is None:
+                orphan(ws_l.title, r, ref, "alerte")
+                continue
+
+            def cell(field):
+                return ws_l.cell(row=r, column=cols_l[field]).value if field in cols_l else None
+
+            status = key(cell("status"))
+            if status and status not in ("ouverte", "levee"):
+                row["warnings"].append({"row": row["id"], "line": r, "field": "alert", "code": "unknown_status",
+                                        "message": f"{ws_l.title}, ligne {r} : statut d'alerte « {status} » "
+                                                   "inconnu, alerte considérée ouverte."})
+            reported, _bad = _first_date(cell("reported"))
+            resolved_on, _bad = _first_date(cell("resolved"))
+            row["alerts"].append({
+                "id": f"{row['id']}:a{len(row['alerts'])}", "text": text, **classify_alert(text),
+                "expected": re.sub(r"\s+", " ", _text(cell("expected"))).strip(),
+                "decision_owner": _clip(_text(cell("decision_owner")), 160),
+                "reported_on": reported, "resolved": status == "levee",
+                "resolved_on": resolved_on if status == "levee" else None, "line": r,
+            })
+            kept += 1
+        sources["alerts"] = {"sheet": ws_l.title, "header_row": header_l, "rows": kept}
+
+    sections = []
+    for kind in (PROJECTS, TASKS):
+        found_rows = [r for r in rows if r["section"] == kind]
+        sections.append({
+            "kind": kind, "sheet": ws.title,
+            "title": "Portefeuille — projets" if kind == PROJECTS else "Portefeuille — tâches",
+            "header_row": header_row, "first_row": found_rows[0]["row"] if found_rows else None,
+            "last_row": found_rows[-1]["row"] if found_rows else None, "rows": len(found_rows),
+            "columns": sorted(cols, key=cols.get),
+        })
+    return {"sections": sections, "rows": rows, "format": FORMAT_PORTFOLIO, "sources": sources,
+            "warnings": extra_warnings}
+
+
 def parse_workbook(fileobj) -> dict:
-    """Détecte les blocs (projets / tâches) de toutes les feuilles et lit leurs lignes."""
+    """
+    Classeur v2 (onglet Portefeuille reconnu) : Portefeuille + Actions + Alertes. Sinon, format
+    historique : détecte les blocs (projets / tâches) de toutes les feuilles et lit leurs lignes.
+    """
     try:
         workbook = load_workbook(fileobj, data_only=True)
     except Exception as exc:
         raise TrackingImportError("Fichier illisible : un classeur Excel (.xlsx) est attendu.") from exc
-    sections, rows = [], []
     for ws in workbook.worksheets:
         if ws.max_row > MAX_ROWS:
             raise TrackingImportError(f"Feuille « {ws.title} » trop volumineuse ({ws.max_row} lignes).")
+    portfolio = find_portfolio(workbook)
+    if portfolio:
+        return _parse_portfolio(portfolio)
+    sections, rows = [], []
+    for ws in workbook.worksheets:
         headers = []
         for cells in ws.iter_rows():
             cols = _header_columns(cells)
@@ -479,9 +710,9 @@ def parse_workbook(fileobj) -> dict:
             rows.extend(found)
     if not sections:
         raise TrackingImportError(
-            "Aucun bloc « projets » ou « tâches » détecté : la ligne d'en-tête (ENTREPRISE, PROJET, "
-            "PORTEUR, … STATUT) est introuvable.")
-    return {"sections": sections, "rows": rows}
+            "Aucun bloc « projets » ou « tâches » détecté : ni onglet Portefeuille (Réf., Type, Projet / Tâche, "
+            "Porteur, Statut), ni ligne d'en-tête historique (ENTREPRISE, PROJET, PORTEUR, … STATUT).")
+    return {"sections": sections, "rows": rows, "format": FORMAT_LEGACY, "sources": {}, "warnings": []}
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +817,13 @@ def similar_projects(name, projects, *, common=frozenset(), limit=3) -> list[dic
     return out[:limit]
 
 
+def targets_code(targets, task_id):
+    """Code de suivi d'une tâche existante (``ref_targets``), chaîne vide sinon."""
+    if not task_id:
+        return ""
+    return next((code for code, (pk, _p, _t) in targets["T"].items() if pk == task_id), "")
+
+
 def container_project(workspace):
     return (dm.Project.objects.filter(workspace=workspace, category__code=CONTAINER_CATEGORY)
             .order_by("is_archived", "id").first())
@@ -612,6 +850,39 @@ def _alert_match(project_id, task_id, item):
     return None
 
 
+def ref_targets(workspace) -> dict:
+    """
+    Références de suivi existantes de l'espace : ``{"P": {clé: (id, nom, archivé)}, "T": {clé: (id, projet, titre)}}``.
+    Couvre les codes saisis (« P01 », « T01 ») et les références générées par l'export (« P-12 »).
+    """
+    projects = {key(code): (pk, name, archived) for pk, name, archived, code in
+                dm.Project.objects.filter(workspace=workspace).exclude(code="")
+                .values_list("id", "name", "is_archived", "code")}
+    tasks = {key(code): (pk, project_id, title) for pk, project_id, title, code in
+             dm.Task.objects.filter(workspace=workspace, is_archived=False, parent__isnull=True).exclude(code="")
+             .order_by("-id").values_list("id", "project_id", "title", "code")}
+    return {"P": projects, "T": tasks}
+
+
+def match_ref(workspace, ref, kind, targets):
+    """Ligne v2 → objet existant par sa référence (code, puis « P-12 » / « T-34 » de l'export DevFlow)."""
+    if not ref:
+        return None
+    hit = targets[kind].get(key(ref))
+    if hit:
+        return hit
+    fallback = FALLBACK_REF.match(ref.strip().upper())
+    if not fallback or fallback.group(1) != kind:
+        return None
+    pk = int(fallback.group(2))
+    if kind == "P":
+        found = dm.Project.objects.filter(workspace=workspace, pk=pk).values_list("id", "name", "is_archived").first()
+    else:
+        found = (dm.Task.objects.filter(workspace=workspace, pk=pk, is_archived=False, parent__isnull=True)
+                 .values_list("id", "project_id", "title").first())
+    return found
+
+
 def analyze(document_import) -> dict:
     """Analyse complète d'un fichier déjà téléversé (aucune écriture métier)."""
     workspace = document_import.workspace
@@ -621,6 +892,7 @@ def analyze(document_import) -> dict:
         raise TrackingImportError("Fichier trop volumineux (10 Mo maximum).")
     parsed = parse_workbook(io.BytesIO(data))
     rows = parsed["rows"]
+    targets = ref_targets(workspace)
 
     projects = {key(name): (pk, name, archived) for pk, name, archived in
                 dm.Project.objects.filter(workspace=workspace).values_list("id", "name", "is_archived")}
@@ -640,7 +912,7 @@ def analyze(document_import) -> dict:
         if not row["title"]:
             row["default"] = {"action": "skip", "target_id": None}
         elif row["section"] == PROJECTS:
-            hit = projects.get(key(_clip(row["title"], 160)))
+            hit = match_ref(workspace, row.get("ref"), "P", targets) or projects.get(key(_clip(row["title"], 160)))
             if hit:
                 row["match"] = {"id": hit[0], "name": hit[1], "archived": hit[2]}
                 parent_project = hit[0]
@@ -657,10 +929,21 @@ def analyze(document_import) -> dict:
             row["default"] = {"action": ("update" if hit[2] else "link") if hit else "create",
                               "target_id": hit[0] if hit else None}
         else:
-            hit = tasks_of(container.pk).get((None, key(_clip(row["title"], 220)))) if container else None
+            by_ref = match_ref(workspace, row.get("ref"), "T", targets)
+            hit = by_ref[0] if by_ref else None
             if hit:
-                row["match"] = {"id": hit, "name": _clip(row["title"], 220), "archived": False}
-                parent_project, parent_task = container.pk, hit
+                row["match"] = {"id": hit, "name": by_ref[2], "archived": False}
+                parent_project, parent_task = by_ref[1], hit
+            elif container:
+                hit = tasks_of(container.pk).get((None, key(_clip(row["title"], 220))))
+                # Deux lignes v2 de même intitulé (T01 / T02) restent distinctes : une tâche déjà
+                # référencée sous une autre Réf. n'est pas reprise.
+                code = targets_code(targets, hit)
+                if hit and row.get("ref") and code and key(code) != key(row["ref"]):
+                    hit = None
+                if hit:
+                    row["match"] = {"id": hit, "name": _clip(row["title"], 220), "archived": False}
+                    parent_project, parent_task = container.pk, hit
             row["default"] = {"action": "link" if hit else "create", "target_id": hit, "project_id": None}
         for item in row["next"]:
             hit = None
@@ -692,7 +975,8 @@ def analyze(document_import) -> dict:
     # Personnes → utilisateurs existants (jamais de création de compte)
     people: dict[str, dict] = {}
     for row in rows:
-        for role, names in (("PORTEUR", row["owners"]), ("INTERLOCUTEUR", row["contacts"])):
+        for role, names in (("PORTEUR", row["owners"]), ("PARTICIPANT", row.get("participants", [])),
+                            ("INTERLOCUTEUR", row["contacts"])):
             for name in names:
                 entry = people.setdefault(key(name), {"key": key(name), "name": name, "roles": [], "rows": []})
                 if role not in entry["roles"]:
@@ -705,7 +989,7 @@ def analyze(document_import) -> dict:
         user = found["match"]
         entry["match"] = {"id": user.pk, "name": _user_name(user)} if user else None
         entry["candidates"] = [{"id": u.pk, "name": _user_name(u)} for u in found["candidates"]]
-        entry["unresolved"] = user is None and "PORTEUR" in entry["roles"]
+        entry["unresolved"] = user is None and bool({"PORTEUR", "PARTICIPANT"} & set(entry["roles"]))
         entry["default"] = {"user_id": user.pk if user else None}
 
     statuses: dict[str, dict] = {}
@@ -720,9 +1004,10 @@ def analyze(document_import) -> dict:
 
     unresolved = [p["name"] for p in people.values() if p["unresolved"]]
     ambiguities = [a for row in rows for a in row.pop("ambiguities")]
-    warnings = [w for row in rows for w in row["warnings"]]
+    warnings = [w for row in rows for w in row["warnings"]] + parsed.get("warnings", [])
     return {
-        "kind": KIND, "version": 1,
+        "kind": KIND, "version": 2 if parsed.get("format") == FORMAT_PORTFOLIO else 1,
+        "format": parsed.get("format", FORMAT_LEGACY), "sources": parsed.get("sources", {}),
         "analyzed_at": timezone.now().isoformat(),
         "sections": parsed["sections"], "rows": rows,
         "companies": list(companies.values()), "people": list(people.values()),
@@ -740,6 +1025,9 @@ def analyze(document_import) -> dict:
             "actions_next": sum(len(r["next"]) for r in rows),
             "alerts": sum(len(r["alerts"]) for r in rows),
             "companies": len(companies), "people": len(people),
+            "participants": sum(len(r.get("participants", [])) for r in rows),
+            "actions_completed": sum(1 for r in rows for i in r["next"] if i.get("done")),
+            "alerts_resolved": sum(1 for r in rows for a in r["alerts"] if a.get("resolved")),
             "unresolved_people": len(unresolved),
             "ambiguities": len(ambiguities), "warnings": len(warnings),
         },
@@ -886,6 +1174,7 @@ class _Applier:
                 project, task = self.apply_task(row, decision, raw_text)
             self.apply_companies(row, project, task)
             self.apply_people(row, project, task)
+            self.apply_comment(row, project, task)
             self.apply_done(row, project, task)
             self.apply_next(row, project, task)
             self.apply_alerts(row, project, task)
@@ -974,9 +1263,10 @@ class _Applier:
             self.fail(row, f"action inconnue « {action} ».")
         changes = {"status": values["status"], "progress_percent": values["progress"],
                    "start_date": values["start"], "target_date": values["end"]}
+        code = self.code_of(row)
         if project is None:
             project = dm.Project(
-                workspace=self.ws, name=_clip(row["title"], 160), owner=owners[0] if owners else None,
+                workspace=self.ws, name=_clip(row["title"], 160), owner=owners[0] if owners else None, code=code,
                 status=values["status"] or dm.Project.Status.PLANNED, progress_percent=values["progress"] or 0,
                 start_date=date.fromisoformat(values["start"]) if values["start"] else None,
                 target_date=date.fromisoformat(values["end"]) if values["end"] else None,
@@ -988,14 +1278,32 @@ class _Applier:
         elif action == "update":
             if project.owner_id is None and owners:
                 changes["owner_id"] = owners[0].pk
+            if code and not project.code:
+                changes["code"] = code
             self._update(row, "project", project, changes, raw_text)
         else:
-            self.rec(row, "project", Action.LINKED, project, raw_text)
+            self.set_code(row, project, code, raw_text)
         return project
+
+    @staticmethod
+    def code_of(row) -> str:
+        """Référence du classeur v2 conservée comme code (sauf « P-12 », simple identifiant DevFlow)."""
+        ref = (row.get("ref") or "").strip()
+        return "" if not ref or FALLBACK_REF.match(ref.upper()) else _clip(ref, 30)
+
+    def set_code(self, row, obj, code, raw_text):
+        """Rattachement simple : seul un code de suivi absent est complété (ancienne valeur tracée)."""
+        field = "project" if isinstance(obj, dm.Project) else "task"
+        if code and not obj.code:
+            type(obj).objects.filter(pk=obj.pk).update(code=code)
+            obj.code = code
+            self.rec(row, field, Action.UPDATED, obj, raw_text, previous={"code": ""})
+        else:
+            self.rec(row, field, Action.LINKED, obj, raw_text)
 
     def apply_task(self, row, decision, raw_text):
         values, owners = self.values(row, "task"), self.owners(row)
-        action = decision.get("action")
+        action, code = decision.get("action"), self.code_of(row)
         task = None
         if action in ("update", "link"):
             task = (dm.Task.objects.select_related("project")
@@ -1013,7 +1321,10 @@ class _Applier:
                 project = self.container()
             existing = self.tasks_of(project.pk).get((None, key(_clip(row["title"], 220))))
             if existing:
-                task, action = dm.Task.objects.get(pk=existing), "link"
+                candidate = dm.Task.objects.get(pk=existing)
+                # Même intitulé mais autre référence (T01 / T02 du classeur v2) : tâche distincte.
+                if not (code and candidate.code and key(candidate.code) != key(code)):
+                    task, action = candidate, "link"
         else:
             self.fail(row, f"action inconnue « {action} ».")
         if task is None:
@@ -1021,25 +1332,27 @@ class _Applier:
                 project, _clip(row["title"], 220),
                 description=row["raw"].get("title", "").strip() if row["title_multiline"] or len(row["title"]) > 220 else "",
                 status=values["status"] or dm.Task.Status.TODO, progress=values["progress"] or 0,
-                start=values["start"], due=values["end"], owners=owners,
+                start=values["start"], due=values["end"], owners=owners, code=code,
             )
             self.rec(row, "task", Action.CREATED, task, raw_text)
         elif action == "update":
-            self._update(row, "task", task, {
-                "status": values["status"], "progress_percent": values["progress"],
-                "start_date": values["start"], "due_date": values["end"],
-                "assignee_id": owners[0].pk if owners else None}, raw_text)
+            changes = {"status": values["status"], "progress_percent": values["progress"],
+                       "start_date": values["start"], "due_date": values["end"],
+                       "assignee_id": owners[0].pk if owners else None}
+            if code and not task.code:
+                changes["code"] = code
+            self._update(row, "task", task, changes, raw_text)
         else:
-            self.rec(row, "task", Action.LINKED, task, raw_text)
+            self.set_code(row, task, code, raw_text)
         return project, task
 
     def create_task(self, project, title, *, description="", status, progress=0, start=None, due=None,
-                    owners=(), parent=None):
+                    owners=(), parent=None, code=""):
         from project.services.task_sync import apply_status
 
         task = dm.Task(
             workspace=self.ws, project=project, parent=parent, title=title, description=description,
-            progress_percent=progress, reporter=self.user,
+            progress_percent=progress, reporter=self.user, code=code,
             start_date=date.fromisoformat(start) if start else None,
             due_date=date.fromisoformat(due) if due else None,
         )
@@ -1087,8 +1400,33 @@ class _Applier:
                 link, created = dm.TaskAssignment.objects.get_or_create(
                     task=task, user=user, defaults={"assigned_by": self.user})
                 self.rec(row, "member", Action.CREATED if created else Action.LINKED, link, name, index)
+        for index, name in enumerate(row.get("participants", [])):
+            user = self.people.get(key(name))
+            if user is not None and task is None:
+                # Membre du projet : le participant voit le projet dans son suivi et peut y saisir du temps.
+                member, created = dm.ProjectMember.objects.get_or_create(
+                    project=project, user=user, defaults={"role": "Participant", "is_primary": False})
+                self.rec(row, "member", Action.CREATED if created else Action.LINKED, member, name, index)
+            self.stakeholder(row, project, task, "PARTICIPANT", name, user, index)
         for index, name in enumerate(row["contacts"]):
             self.stakeholder(row, project, task, "INTERLOCUTEUR", name, self.people.get(key(name)), index)
+
+    def apply_comment(self, row, project, task):
+        """Colonne « Commentaire » : note de suivi datée (une seule fois tant que le texte ne change pas)."""
+        text = (row.get("comment") or "").strip()
+        if not text:
+            return
+        latest = (dm.ActivityLog.objects.filter(project=project, task=task, metadata__source=SOURCE,
+                                                metadata__kind="comment").order_by("-id").first())
+        if latest and key(latest.description) == key(text):
+            self.rec(row, "comment", Action.LINKED, latest, text)
+            return
+        log = dm.ActivityLog.objects.create(
+            workspace=self.ws, actor=self.user, project=project, task=task,
+            activity_type=dm.ActivityLog.ActivityType.PROJECT_UPDATED, title=_clip(f"Commentaire : {text}", 200),
+            description=text, metadata={**self.meta, "kind": "comment", "sheet": row["sheet"], "row": row["row"]},
+        )
+        self.rec(row, "comment", Action.CREATED, log, text)
 
     def stakeholder(self, row, project, task, role, name, user, index):
         existing = dm.ProjectStakeholder.objects.filter(project=project, task=task, role=role,
@@ -1115,7 +1453,8 @@ class _Applier:
                 workspace=self.ws, actor=self.user, project=project, task=task,
                 activity_type=dm.ActivityLog.ActivityType.PROJECT_UPDATED,
                 title=_clip(item["text"], 200), description=item["text"],
-                metadata={**self.meta, "kind": "action_done", "sheet": row["sheet"], "row": row["row"]},
+                metadata={**self.meta, "kind": "action_done", "sheet": row["sheet"], "row": item.get("line", row["row"]),
+                          **({"done_on": item["date"]} if item.get("date") else {})},
             )
             self.rec(row, "action_done", Action.CREATED, log, item["text"], index, source_key=sk)
             if self.dec["done_as_tasks"]:
@@ -1136,19 +1475,37 @@ class _Applier:
                 target = dm.Task.objects.filter(workspace=self.ws, pk=decision.get("target_id")).first()
                 if not target:
                     self.fail(row, f"tâche à rattacher introuvable pour « {_clip(item['text'], 60)} ».")
-                self.rec(row, "action_next", Action.LINKED, target, item["text"], index)
+                self.complete_if_done(row, item, target, index)
                 continue
             title = _clip(item["text"], 220)
             existing = self.tasks_of(project.pk).get((task.pk if task else None, key(title)))
             if existing:
-                self.rec(row, "action_next", Action.LINKED, dm.Task(pk=existing), item["text"], index)
+                self.complete_if_done(row, item, dm.Task.objects.get(pk=existing), index)
                 continue
+            done = bool(item.get("done"))
             created = self.create_task(
                 project, title, description=item["text"] if len(item["text"]) > 220 else "",
-                status=dm.Task.Status.TODO, start=item["start"], due=item["due"],
-                owners=owners if len(owners) == 1 else (), parent=task,
+                status=dm.Task.Status.DONE if done else dm.Task.Status.TODO, progress=100 if done else 0,
+                start=item["start"], due=item["due"], owners=owners if len(owners) == 1 else (), parent=task,
             )
             self.rec(row, "action_next", Action.CREATED, created, item["text"], index)
+
+    def complete_if_done(self, row, item, target, index):
+        """Action « Réalisée ? = Oui » rattachée à une tâche encore ouverte : la tâche est terminée."""
+        from project.services.task_sync import apply_status
+
+        closed = (dm.Task.Status.DONE, dm.Task.Status.CANCELLED)
+        if not item.get("done") or target.status in closed:
+            self.rec(row, "action_next", Action.LINKED, target, item["text"], index)
+            return
+        previous = {name: getattr(target, name) for name in ("status", "started_at", "completed_at",
+                                                             "progress_percent")}
+        apply_status(target, dm.Task.Status.DONE)
+        target._skip_budget_refresh = True
+        target._skip_tracking_notification = True
+        target.save()
+        self.rec(row, "action_next", Action.UPDATED, target, item["text"], index, previous={
+            k: (v.isoformat() if isinstance(v, (date, datetime)) else v) for k, v in previous.items()})
 
     def apply_alerts(self, row, project, task):
         owners = self.owners(row)
@@ -1162,15 +1519,23 @@ class _Applier:
             if kind not in ALERT_KINDS or severity not in dm.Risk.Severity.values:
                 self.fail(row, "type ou niveau d'alerte invalide.")
             hit = _alert_match(project.pk, task.pk if task else None, {**item, "kind": kind})
+            resolved = bool(item.get("resolved"))
+            expected = item.get("expected") or ""
             if hit:
-                model = dm.MeetingDecision if kind == "DECISION" else dm.Risk
-                self.rec(row, "alert", Action.LINKED, model(pk=hit), item["text"], index)
+                if kind != "DECISION" and resolved:
+                    self.resolve_risk(row, item, hit, index)
+                else:
+                    model = dm.MeetingDecision if kind == "DECISION" else dm.Risk
+                    self.rec(row, "alert", Action.LINKED, model(pk=hit), item["text"], index)
                 continue
+            reported = date.fromisoformat(item["reported_on"]) if item.get("reported_on") else None
             if kind == "DECISION":
                 target = dm.MeetingDecision(
-                    workspace=self.ws, task=task, title=_clip(item["text"], 250), description=item["text"],
-                    status=dm.MeetingDecision.Status.PENDING,
-                    impact_summary=f"Importé du suivi ({row['sheet']}, ligne {row['row']}).",
+                    workspace=self.ws, task=task, title=_clip(item["text"], 250),
+                    description=item["text"] + (f"\n\nDécision / action attendue : {expected}" if expected else ""),
+                    status=dm.MeetingDecision.Status.VALIDATED if resolved else dm.MeetingDecision.Status.PENDING,
+                    impact_summary=f"Importé du suivi ({row['sheet']}, ligne {item.get('line', row['row'])})."
+                    + (f" Responsable décision : {item['decision_owner']}." if item.get("decision_owner") else ""),
                 )
                 target._skip_tracking_notification = True  # un seul récapitulatif par porteur en fin d'import
                 target.save()
@@ -1179,11 +1544,27 @@ class _Applier:
                 target = dm.Risk(
                     workspace=self.ws, project=project, task=task, title=_clip(item["text"], 180),
                     description=item["text"], severity=severity, category=kind,
-                    owner=owners[0] if owners else None,
+                    owner=owners[0] if owners else None, mitigation_plan=expected,
+                    decision_owner=_clip(item.get("decision_owner") or "", 160), reported_on=reported,
+                    status=dm.Risk.Status.CLOSED if resolved else dm.Risk.Status.OPEN,
+                    resolved_on=date.fromisoformat(item["resolved_on"]) if resolved and item.get("resolved_on") else None,
                 )
                 target._skip_tracking_notification = True
                 target.save()
             self.rec(row, "alert", Action.CREATED, target, item["text"], index)
+
+    def resolve_risk(self, row, item, risk_id, index):
+        """Alerte « Levée » dans le classeur, encore ouverte dans DevFlow : elle est levée (date du classeur)."""
+        risk = dm.Risk.objects.get(pk=risk_id)
+        if risk.status in dm.Risk.RESOLVED:
+            self.rec(row, "alert", Action.LINKED, risk, item["text"], index)
+            return
+        previous = {"status": risk.status, "resolved_on": None}
+        risk.status = dm.Risk.Status.CLOSED
+        risk.resolved_on = date.fromisoformat(item["resolved_on"]) if item.get("resolved_on") else None
+        risk._skip_tracking_notification = True
+        risk.save()
+        self.rec(row, "alert", Action.UPDATED, risk, item["text"], index, previous=previous)
 
 
 def apply_import(document_import, overrides, user) -> dict:
@@ -1235,7 +1616,7 @@ _DELETABLE = {
     "ActivityLog": dm.ActivityLog, "ProjectStakeholder": dm.ProjectStakeholder, "ProjectLabel": dm.ProjectLabel,
     "TaskLabel": dm.TaskLabel, "ProjectMember": dm.ProjectMember, "TaskAssignment": dm.TaskAssignment,
 }
-_UPDATABLE = {"Project": dm.Project, "Task": dm.Task, "Label": dm.Label}
+_UPDATABLE = {"Project": dm.Project, "Task": dm.Task, "Label": dm.Label, "Risk": dm.Risk}
 
 
 def rollback_import(document_import, user) -> dict:

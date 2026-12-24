@@ -10,7 +10,7 @@ import { useMe } from "@/features/auth/api";
 import { formatDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ApiError } from "@/services/api";
-import { EXPORT_ERROR, downloadSelectionExport, useExportProjects, type ExportMode, type ExportPeriod } from "./api";
+import { EXPORT_ERROR, downloadSelectionExport, useExportProjects, type ExportLayout, type ExportMode, type ExportPeriod } from "./api";
 
 /** Présélection facultative : les projets filtrés de la liste d'origine (jamais cochés d'office). */
 export interface Preselection { count?: number; load: () => Promise<number[]> }
@@ -21,6 +21,10 @@ const MONTHS = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet"
 const MODES: [ExportMode, string, string][] = [
   ["full", "Suivi complet", "Toutes les lignes des projets cochés, même anciens, dans l'état connu à la fin de la période."],
   ["period", "Activités de la période", "Uniquement les projets actifs sur la période (tâches créées ou terminées, temps saisi, jalons), actions menées limitées à la période."],
+];
+const LAYOUTS: [ExportLayout, string, string][] = [
+  ["suivi", "Classeur de suivi", "Onglets de l'équipe : tableau de bord, portefeuille, actions, alertes, temps passé. Réimportable."],
+  ["direction", "Feuille Direction", "Format historique « PROJET » : bloc projets puis bloc tâches, une ligne par élément."],
 ];
 const MAX_YEARS = 5;
 type ActivityFilter = "all" | "active" | "idle";
@@ -65,8 +69,9 @@ function Section({ title, aside, children }: { title: string; aside?: ReactNode;
 }
 
 /**
- * Fenêtre « Exporter le suivi Excel » : projets cochés, période et mode. Le classeur garde le
- * modèle de la Direction ; Django applique le périmètre et refuse tout projet non accessible.
+ * Fenêtre « Exporter le suivi Excel » : projets cochés, période, mode et mise en page (classeur
+ * de suivi de l'équipe ou feuille Direction historique) ; Django applique le périmètre et refuse
+ * tout projet non accessible.
  */
 export function ExportTrackingDialog({ open, onOpenChange, preselect }: {
   open: boolean; onOpenChange: (open: boolean) => void; preselect?: Preselection;
@@ -82,6 +87,7 @@ export function ExportTrackingDialog({ open, onOpenChange, preselect }: {
   const [start, setStart] = useState(iso(now.getFullYear(), now.getMonth() + 1, 1));
   const [end, setEnd] = useState(iso(now.getFullYear(), now.getMonth() + 1, now.getDate()));
   const [mode, setMode] = useState<ExportMode>("full");
+  const [layout, setLayout] = useState<ExportLayout>("suivi");
   const [pending, setPending] = useState(false);
   const [presetting, setPresetting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -146,7 +152,7 @@ export function ExportTrackingDialog({ open, onOpenChange, preselect }: {
     if (invalidPeriod) return setError(invalidPeriod);
     setPending(true);
     try {
-      const { rows } = await downloadSelectionExport({ projects: selected.map((p) => p.id), period, mode });
+      const { rows } = await downloadSelectionExport({ projects: selected.map((p) => p.id), period, mode, layout });
       toast.success(rows ? `Suivi Excel téléchargé (${rows} ligne(s)).` : "Suivi Excel téléchargé : aucune ligne pour cette période.");
       onOpenChange(false);
     } catch (e) {
@@ -277,6 +283,16 @@ export function ExportTrackingDialog({ open, onOpenChange, preselect }: {
               <label key={value} className={cn("flex cursor-pointer gap-3 rounded-2xl border p-3 transition-colors hover:bg-hover",
                 mode === value && "border-primary-strong bg-primary-faint")}>
                 <input type="radio" name="export-mode" value={value} checked={mode === value} onChange={() => setMode(value)}
+                  className="mt-0.5 size-4 shrink-0 accent-[var(--primary-strong)]" />
+                <span><span className="block text-sm font-semibold">{label}</span><span className="block text-xs text-muted-foreground">{hint}</span></span>
+              </label>
+            ))}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Mise en page du fichier">
+            {LAYOUTS.map(([value, label, hint]) => (
+              <label key={value} className={cn("flex cursor-pointer gap-3 rounded-2xl border p-3 transition-colors hover:bg-hover",
+                layout === value && "border-primary-strong bg-primary-faint")}>
+                <input type="radio" name="export-layout" value={value} checked={layout === value} onChange={() => setLayout(value)}
                   className="mt-0.5 size-4 shrink-0 accent-[var(--primary-strong)]" />
                 <span><span className="block text-sm font-semibold">{label}</span><span className="block text-xs text-muted-foreground">{hint}</span></span>
               </label>

@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from html import escape
 
+from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -45,6 +48,20 @@ DUE_SOON_DAYS = 7
 STALE_DAYS = 14
 ZERO_HOURS = Decimal("0")
 PORTEUR_ROLE = "Porteur"
+PARTICIPANT_ROLE = "Participant"
+
+# Classeur v2 (Portefeuille) : statuts capitalisés, santé et statut des actions calculés.
+PORTFOLIO_STATUS = {"en_cours": "En cours", "suspendu": "Suspendu", "realise": "Réalisé", "annule": "Annulé"}
+HEALTH_LABELS = {
+    "done": "Terminé", "on_track": "Dans les temps", "soon": "Échéance proche", "blocked": "Bloqué / en attente",
+    "late": "En retard", "suspended": "Suspendu", "cancelled": "Annulé",
+}
+ACTION_STATUS_LABELS = {
+    "done": "Réalisée", "planned": "Planifiée", "soon": "≤ 7 jours", "late": "En retard", "unplanned": "À planifier",
+}
+ALERT_STATE_LABELS = {"open": "Ouverte", "resolved": "Levée"}
+RESOLVED_RISKS = (dm.Risk.Status.MITIGATED, dm.Risk.Status.CLOSED)
+MAX_RESOLVED_ALERTS = 10  # alertes levées conservées par ligne (registre)
 
 
 class TrackingFilterError(ValueError):
@@ -158,10 +175,11 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
     pids = set(project_ids.values_list("id", flat=True))
     tids = set(activity_ids.values_list("id", flat=True))
 
-    projects = list(dm.Project.objects.filter(id__in=pids).select_related("owner", "workspace")
-                    .order_by("workspace__name", "name"))
-    activities = list(dm.Task.objects.filter(id__in=tids).select_related("assignee", "project", "workspace")
-                      .order_by("workspace__name", "id"))
+    # Ordre du portefeuille : par espace, puis par référence (P01, P02… T10 après T9), puis par nom.
+    projects = sorted(dm.Project.objects.filter(id__in=pids).select_related("owner", "workspace")
+                      .order_by("workspace__name", "name"), key=lambda p: (p.workspace.name, *_ref_order(p.code)))
+    activities = sorted(dm.Task.objects.filter(id__in=tids).select_related("assignee", "project", "workspace")
+                        .order_by("workspace__name", "id"), key=lambda t: (t.workspace.name, *_ref_order(t.code)))
 
     companies_p, companies_t = defaultdict(list), defaultdict(list)
     for pk, name in (dm.ProjectLabel.objects.filter(project_id__in=pids, label__kind=dm.Label.Kind.COMPANY)
@@ -171,16 +189,25 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
                      .order_by("label__name").values_list("task_id", "label__name")):
         companies_t[pk].append(name)
 
-    people = defaultdict(lambda: {"PORTEUR": [], "INTERLOCUTEUR": []})
-    for pid, tid, role, name in (dm.ProjectStakeholder.objects
-                                 .filter(Q(project_id__in=pids, task__isnull=True) | Q(task_id__in=tids))
-                                 .order_by("id").values_list("project_id", "task_id", "role", "name")):
-        people[("T", tid) if tid else ("P", pid)][role].append(name)
+    people = defaultdict(lambda: {"PORTEUR": [], "PARTICIPANT": [], "INTERLOCUTEUR": []})
+    for pid, tid, role, name, uid in (dm.ProjectStakeholder.objects
+                                      .filter(Q(project_id__in=pids, task__isnull=True) | Q(task_id__in=tids))
+                                      .order_by("id").values_list("project_id", "task_id", "role", "name", "user_id")):
+        people[("T", tid) if tid else ("P", pid)][role].append((name, uid))
 
-    members = defaultdict(list)
-    for member in (dm.ProjectMember.objects.filter(project_id__in=pids, role__iexact=PORTEUR_ROLE)
+    members, participants = defaultdict(list), defaultdict(list)
+    for member in (dm.ProjectMember.objects.filter(project_id__in=pids)
+                   .filter(Q(role__iexact=PORTEUR_ROLE) | Q(role__iexact=PARTICIPANT_ROLE))
                    .select_related("user").order_by("-is_primary", "id")):
-        members[member.project_id].append(member.user)
+        target = members if member.role.lower() == PORTEUR_ROLE.lower() else participants
+        target[member.project_id].append(member.user)
+
+    # Commentaire de suivi (colonne « Commentaire » du portefeuille) : la note la plus récente.
+    comments = {}
+    for pid, tid, text in (dm.ActivityLog.objects.filter(metadata__source=SOURCE, metadata__kind="comment")
+                           .filter(Q(project_id__in=pids, task__isnull=True) | Q(task_id__in=tids))
+                           .order_by("id").values_list("project_id", "task_id", "description")):
+        comments[("T", tid) if tid else ("P", pid)] = text or ""
     assignees = defaultdict(list)
     for link in (dm.TaskAssignment.objects.filter(task_id__in=tids, is_active=True)
                  .select_related("user").order_by("id")):
@@ -188,17 +215,20 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
 
     known_by = Q(created_at__date__lte=until) if until else Q()
     done, upcoming = defaultdict(list), defaultdict(list)
-    for pid, tid, text, title, created in (
+    for pid, tid, text, title, created, done_on in (
             dm.ActivityLog.objects.filter(known_by, metadata__source=SOURCE, metadata__kind="action_done")
             .filter(Q(project_id__in=pids, task__isnull=True) | Q(task_id__in=tids))
-            .order_by("id").values_list("project_id", "task_id", "description", "title", "created_at")):
-        done[("T", tid) if tid else ("P", pid)].append(
-            {"text": text or title, "date": created.date().isoformat(), "source": "history"})
+            .order_by("id").values_list("project_id", "task_id", "description", "title", "created_at",
+                                        "metadata__done_on")):
+        # Date de l'action dans le classeur (import v2) si elle est connue, sinon date d'enregistrement.
+        when = done_on if isinstance(done_on, str) and len(done_on) == 10 else created.date().isoformat()
+        done[("T", tid) if tid else ("P", pid)].append({"text": text or title, "date": when, "source": "history"})
     task_rows = (dm.Task.objects.filter(is_archived=False)
                  .filter(Q(project_id__in=pids, parent__isnull=True) | Q(parent_id__in=tids))
                  .order_by("due_date", "id")
-                 .values_list("id", "project_id", "parent_id", "title", "status", "due_date", "completed_at"))
-    for pk, pid, parent_id, title, status, due, completed in task_rows:
+                 .values_list("id", "project_id", "parent_id", "title", "status", "due_date", "completed_at",
+                              "start_date"))
+    for pk, pid, parent_id, title, status, due, completed, start in task_rows:
         ref = ("T", parent_id) if parent_id else ("P", pid)
         if status == dm.Task.Status.DONE and until and completed and completed.date() > until:
             status = dm.Task.Status.IN_PROGRESS  # terminée après la date de fin : encore à venir à cette date
@@ -207,6 +237,7 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
                               "source": "task", "id": pk})
         elif status != dm.Task.Status.CANCELLED:
             upcoming[ref].append({"id": pk, "text": title, "due": due.isoformat() if due else None,
+                                  "start": start.isoformat() if start else None,
                                   "status": status, "late": bool(due and due < today)})
     if milestones:
         for pk, pid, name, status, due, completed in (
@@ -219,27 +250,52 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
             else:
                 label = "Jalon manqué" if status == dm.Milestone.Status.MISSED else "Jalon"
                 upcoming[("P", pid)].append({"id": None, "text": f"{label} : {name}", "due": due.isoformat(),
-                                             "status": status, "late": bool(due < today)})
+                                             "start": None, "status": status, "late": bool(due < today)})
 
-    alerts = defaultdict(list)
-    for pk, pid, tid, title, severity, category in (
-            dm.Risk.objects.filter(known_by, is_archived=False, status__in=[dm.Risk.Status.OPEN, dm.Risk.Status.ESCALATED])
+    # Registre des alertes : ouvertes (risques ouverts / escaladés, décisions en attente) et levées
+    # (risques maîtrisés ou clos). À une date de fin (``until``), une alerte levée après reste ouverte.
+    alerts, resolved = defaultdict(list), defaultdict(list)
+    as_of = until or today
+    for (pk, pid, tid, title, severity, category, status, expected, decision_owner, owner_first, owner_last,
+         reported, created, resolved_on) in (
+            dm.Risk.objects.filter(known_by, is_archived=False)
             .filter(Q(project_id__in=pids) | Q(task_id__in=tids))
-            .order_by("id").values_list("id", "project_id", "task_id", "title", "severity", "category")):
-        alerts[("T", tid) if tid in tids else ("P", pid)].append({
+            .order_by("id").values_list(
+                "id", "project_id", "task_id", "title", "severity", "category", "status", "mitigation_plan",
+                "decision_owner", "owner__first_name", "owner__last_name", "reported_on", "created_at",
+                "resolved_on")):
+        is_resolved = status in RESOLVED_RISKS and not (until and resolved_on and resolved_on > until)
+        reported = reported or _day_of(created)
+        end_day = resolved_on if is_resolved and resolved_on else as_of
+        item = {
             "id": pk, "type": "risk", "kind": category, "kind_label": ALERT_LABELS.get(category, "Alerte"),
-            "severity": severity, "severity_label": SEVERITY_LABELS.get(severity, severity), "text": title})
+            "severity": severity, "severity_label": SEVERITY_LABELS.get(severity, severity), "text": title,
+            "expected": expected or "",
+            "decision_owner": decision_owner or f"{owner_first or ''} {owner_last or ''}".strip(),
+            "reported_on": reported.isoformat() if reported else None,
+            "resolved_on": resolved_on.isoformat() if is_resolved and resolved_on else None,
+            "state": "resolved" if is_resolved else "open",
+            "state_label": ALERT_STATE_LABELS["resolved" if is_resolved else "open"],
+            "days_open": max(0, (end_day - reported).days) if reported else None,
+        }
+        (resolved if is_resolved else alerts)[("T", tid) if tid in tids else ("P", pid)].append(item)
     through = dm.MeetingDecision.projects.through
-    for pid, pk, title, tid in (
+    for pid, pk, title, tid, description, created in (
             through.objects.filter(meetingdecision__status=dm.MeetingDecision.Status.PENDING,
                                    meetingdecision__is_archived=False)
             .filter(Q(meetingdecision__created_at__date__lte=until) if until else Q())
             .filter(Q(project_id__in=pids) | Q(meetingdecision__task_id__in=tids))
             .order_by("meetingdecision_id")
-            .values_list("project_id", "meetingdecision_id", "meetingdecision__title", "meetingdecision__task_id")):
+            .values_list("project_id", "meetingdecision_id", "meetingdecision__title", "meetingdecision__task_id",
+                         "meetingdecision__description", "meetingdecision__created_at")):
+        reported = _day_of(created)
         alerts[("T", tid) if tid in tids else ("P", pid)].append({
             "id": pk, "type": "decision", "kind": "DECISION", "kind_label": ALERT_LABELS["DECISION"],
-            "severity": None, "severity_label": "", "text": title})
+            "severity": None, "severity_label": "", "text": title,
+            "expected": description if description and key(description) != key(title) else "",
+            "decision_owner": "", "reported_on": reported.isoformat(), "resolved_on": None,
+            "state": "open", "state_label": ALERT_STATE_LABELS["open"], "days_open": max(0, (as_of - reported).days),
+        })
 
     # Temps saisi dans les timesheets : heures et dernière saisie par projet / activité
     # (sous-tâches comprises). Une saisie récente compte comme une mise à jour.
@@ -323,80 +379,195 @@ def build_rows(scope, user=None, *, project_id=None, selection=None, today=None,
             "hours": ZERO_HOURS, "last": last_day})
         item["hours"] += hours or ZERO_HOURS
         item["last"] = max(item["last"], last_day)
+    period_hours: dict[tuple, Decimal] = defaultdict(lambda: ZERO_HOURS)
+    for item in worked.values():
+        period_hours[item["ref"]] += item["hours"]
     # Ordre chronologique (comme l'historique) : l'écran affiche les plus récentes en dernier.
     for item in sorted(worked.values(), key=lambda i: (i["last"], key(i["label"]), i["person"])):
         done[item["ref"]].append({
             "text": f"{item['label']} — {item['person']}, {_hours(item['hours'])} ({item['last']:%d/%m})",
             "date": item["last"].isoformat(), "source": "timesheet"})
 
-    def people_of(ref, users):
+    def people_of(ref, users, members_participating=()):
         owners, seen = [], set()
         for user_obj in users:
             if user_obj and user_obj.pk not in seen:
                 seen.add(user_obj.pk)
                 owners.append({"name": _name(user_obj), "user_id": user_obj.pk})
         known = {key(o["name"]) for o in owners}
-        for name in people[ref]["PORTEUR"]:  # porteurs sans compte DevFlow
+        for name, uid in people[ref]["PORTEUR"]:  # porteurs sans compte DevFlow
             if key(name) not in known:
                 known.add(key(name))
-                owners.append({"name": name, "user_id": None})
-        return owners, list(people[ref]["INTERLOCUTEUR"])
+                owners.append({"name": name, "user_id": uid})
+        # Participants (classeur v2 : un seul porteur, les autres membres en participants).
+        others = []
+        for user_obj in members_participating:
+            if user_obj and key(_name(user_obj)) not in known:
+                known.add(key(_name(user_obj)))
+                others.append({"name": _name(user_obj), "user_id": user_obj.pk})
+        for name, uid in people[ref]["PARTICIPANT"]:
+            if key(name) not in known:
+                known.add(key(name))
+                others.append({"name": name, "user_id": uid})
+        return owners, others, [name for name, _uid in people[ref]["INTERLOCUTEUR"]]
 
-    def row(kind, obj, ref, *, title, status_key, start, end, owners, contacts, companies, project):
+    def row(kind, obj, ref, *, title, status_key, start, end, owners, participants, contacts, companies, project):
         done_items, seen = [], set()
         for item in done[ref]:  # une action importée puis créée en tâche n'apparaît qu'une fois
             if key(item["text"]) not in seen:
                 seen.add(key(item["text"]))
                 done_items.append(item)
-        next_items, row_alerts = upcoming[ref], alerts[ref]
+        row_alerts = alerts[ref]
+        next_items = [action_details(item, start, end, today) for item in upcoming[ref]]
         is_open = status_key not in CLOSED
         late = bool(end and end < today and is_open)
         logged_hours, last_logged = logged[ref] if ref in logged else (ZERO_HOURS, None)
         last_update = max(filter(None, (obj.updated_at, last_logged, touched.get(ref))), default=None)
-        return {
+        open_dues = [i["due_effective"] for i in next_items if i["due_effective"]]
+        reference = (obj.code or "").strip()
+        data = {
             "id": f"{ref[0]}{obj.pk}", "kind": kind, "pk": obj.pk,
+            "ref": reference or f"{ref[0]}-{obj.pk}", "ref_is_code": bool(reference),
+            "type_label": "Projet" if kind == "project" else "Tâche",
             "workspace": {"id": obj.workspace_id, "name": obj.workspace.name},
             "project": project, "title": title, "companies": companies,
-            "owners": owners, "contacts": contacts,
+            "owners": owners, "participants": participants, "contacts": contacts,
+            "comment": comments.get(ref, ""),
             "progress": obj.progress_percent or 0,
             "status": obj.status, "status_label": obj.get_status_display(),
             "status_key": status_key, "sheet_status": STATUS_LABELS[status_key],
+            "portfolio_status": PORTFOLIO_STATUS[status_key],
             "start": start.isoformat() if start else None, "end": end.isoformat() if end else None,
             "late": late, "days_late": (today - end).days if late else 0,
+            "days_left": (end - today).days if end and is_open else None,
             "due_soon": bool(end and is_open and today <= end <= today + timedelta(days=DUE_SOON_DAYS)),
             "stale": bool(is_open and last_update and (timezone.now() - last_update).days >= STALE_DAYS),
             "logged_hours": float(logged_hours),
+            "period_hours": float(period_hours.get(ref, ZERO_HOURS)),
             "last_logged_at": last_logged.isoformat() if last_logged else None,
             "done": done_items, "next": next_items, "alerts": row_alerts,
+            "alerts_resolved": resolved[ref][-MAX_RESOLVED_ALERTS:], "alerts_resolved_count": len(resolved[ref]),
+            "main_alert": row_alerts[0]["text"] if row_alerts else "",
+            "actions_done": len(done_items), "actions_open": len(next_items),
+            "actions_late": sum(1 for i in next_items if i["action_status"] == "late"),
+            "actions_soon": sum(1 for i in next_items if i["action_status"] == "soon"),
+            "actions_unplanned": sum(1 for i in next_items if i["action_status"] == "unplanned"),
+            "next_due": min(open_dues) if open_dues else None,
             "blocked": obj.status == "BLOCKED" or any(a["kind"] in ("BLOCKER", "DEPENDENCY") for a in row_alerts),
             "pending_decisions": sum(1 for a in row_alerts if a["type"] == "decision"),
             "updated_at": obj.updated_at.isoformat() if obj.updated_at else None,
         }
+        data["health"] = health_of(data, today)
+        data["health_label"] = HEALTH_LABELS[data["health"]]
+        data["checks"] = coherence_checks(data)
+        data["control"] = data["checks"][0] if data["checks"] else "OK"
+        return data
 
     rows = []
     for project in projects:
         ref = ("P", project.pk)
-        owners, contacts = people_of(ref, [project.owner, *members[project.pk]])
+        owners, others, contacts = people_of(ref, [project.owner, *members[project.pk]], participants[project.pk])
         rows.append(row(
             "project", project, ref, title=project.name,
             status_key=PROJECT_STATUS_KEY.get(project.status, "en_cours"),
-            start=project.start_date, end=project.target_date, owners=owners, contacts=contacts,
-            companies=companies_p[project.pk], project={"id": project.pk, "name": project.name}))
+            start=project.start_date, end=project.target_date, owners=owners, participants=others,
+            contacts=contacts, companies=companies_p[project.pk], project={"id": project.pk, "name": project.name}))
     for task in activities:
         ref = ("T", task.pk)
-        owners, contacts = people_of(ref, [task.assignee, *assignees[task.pk]])
+        owners, others, contacts = people_of(ref, [task.assignee, *assignees[task.pk]])
         rows.append(row(
             "task", task, ref, title=task.title,
             status_key=TASK_STATUS_KEY.get(task.status, "en_cours"),
-            start=task.start_date, end=task.due_date, owners=owners, contacts=contacts,
+            start=task.start_date, end=task.due_date, owners=owners, participants=others, contacts=contacts,
             companies=companies_t[task.pk], project={"id": task.project_id, "name": task.project.name}))
     return rows
+
+
+def _ref_order(code) -> tuple:
+    """Clé de tri naturel d'une référence de suivi ; lignes sans référence en dernier (ordre d'origine)."""
+    code = (code or "").strip()
+    if not code:
+        return (1, ())
+    return (0, tuple((0, int(part), "") if part.isdigit() else (1, 0, part.casefold())
+                     for part in re.findall(r"\d+|\D+", code)))
+
+
+def action_details(item, row_start, row_end, today) -> dict:
+    """
+    Action à mener enrichie comme l'onglet « Actions » du classeur : échéance retenue (saisie,
+    sinon fin prévue de la ligne), statut (≤ 7 jours, en retard, à planifier…), contrôle.
+    """
+    due = date.fromisoformat(item["due"]) if item.get("due") else None
+    effective = due or row_end
+    if effective is None:
+        status = "unplanned"
+    elif effective < today:
+        status = "late"
+    elif (effective - today).days <= DUE_SOON_DAYS:
+        status = "soon"
+    else:
+        status = "planned"
+    start = date.fromisoformat(item["start"]) if item.get("start") else None
+    if start and due and due < start:
+        control = "Échéance antérieure au début"
+    elif effective is None:
+        control = "Échéance à définir"
+    else:
+        control = "OK"
+    return {
+        **item,
+        "due_effective": effective.isoformat() if effective else None,
+        "due_inherited": bool(effective and not due),
+        "days_left": (effective - today).days if effective else None,
+        "action_status": status, "action_status_label": ACTION_STATUS_LABELS[status],
+        "week": f"S{effective.isocalendar()[1]:02d}" if effective else "",
+        "control": control,
+    }
+
+
+def health_of(row, today) -> str:
+    """Santé d'une ligne, règle de la colonne « Santé » du portefeuille (ordre de priorité inchangé)."""
+    status = row["status_key"]
+    if status == "realise":
+        return "done"
+    if status == "annule":
+        return "cancelled"
+    if status == "suspendu":
+        return "suspended"
+    if row["actions_late"] or row["late"]:
+        return "late"
+    if row["alerts"]:
+        return "blocked"
+    if row["days_left"] is not None and row["days_left"] <= DUE_SOON_DAYS:
+        return "soon"
+    return "on_track"
+
+
+def coherence_checks(row) -> list[str]:
+    """Contrôles de cohérence du portefeuille (tous ceux qui échouent, dans l'ordre du classeur)."""
+    out = []
+    status, progress = row["status_key"], row["progress"]
+    if progress >= 100 and status != "realise":
+        out.append(f"Avancement 100 % mais statut « {row['portfolio_status']} »")
+    if status == "realise" and progress < 100:
+        out.append("Statut Réalisé mais avancement < 100 %")
+    if row["start"] and row["end"] and row["end"] < row["start"]:
+        out.append("Date de fin antérieure au début")
+    if not row["owners"]:
+        out.append("Porteur non renseigné")
+    elif len(row["owners"]) > 1:
+        out.append("Un seul porteur attendu")
+    if row["actions_done"] + row["actions_open"] == 0:
+        out.append("Aucune action renseignée")
+    if status == "en_cours" and not row["end"]:
+        out.append("Date de fin prévue manquante")
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Filtres
 # ---------------------------------------------------------------------------
-FILTER_KEYS = ("section", "workspace", "company", "project", "owner", "status", "from", "to",
+FILTER_KEYS = ("section", "workspace", "company", "project", "owner", "status", "health", "from", "to",
                "late", "alert", "progress_min", "progress_max", "q")
 ALERT_FILTERS = ("DECISION", "DEPENDENCY", "BLOCKER", "RISK", "ALERT")
 
@@ -438,6 +609,11 @@ def parse_filters(params) -> dict:
         if any(v not in STATUS_LABELS for v in values):
             raise TrackingFilterError("Paramètre « status » invalide.")
         filters["status"] = values
+    if raw["health"]:
+        values = [v for v in raw["health"].split(",") if v]
+        if any(v not in HEALTH_LABELS for v in values):
+            raise TrackingFilterError("Paramètre « health » invalide.")
+        filters["health"] = values
     for name in ("from", "to"):
         if raw[name]:
             filters[name] = _day(raw[name], name)
@@ -482,6 +658,8 @@ def _matches(row, f) -> bool:
             return False
     if f.get("status") and row["status_key"] not in f["status"]:
         return False
+    if f.get("health") and row["health"] not in f["health"]:
+        return False
     if f.get("from") or f.get("to"):
         days = [date.fromisoformat(d) for d in (row["start"], row["end"]) if d]
         if not days:
@@ -505,9 +683,10 @@ def _matches(row, f) -> bool:
         return False
     if f.get("q"):
         haystack = key(" ".join([
-            row["title"], row["project"]["name"], *row["companies"], *[o["name"] for o in row["owners"]],
-            *row["contacts"], *[i["text"] for i in row["done"]], *[i["text"] for i in row["next"]],
-            *[a["text"] for a in row["alerts"]], row["sheet_status"]]))
+            row["ref"], row["title"], row["project"]["name"], *row["companies"], *[o["name"] for o in row["owners"]],
+            *[p["name"] for p in row["participants"]], *row["contacts"], row["comment"],
+            *[i["text"] for i in row["done"]], *[i["text"] for i in row["next"]],
+            *[a["text"] for a in row["alerts"]], row["sheet_status"], row["portfolio_status"], row["health_label"]]))
         if any(token not in haystack for token in key(f["q"]).split()):
             return False
     return True
@@ -536,7 +715,9 @@ def describe_filters(filters, rows) -> list[str]:
             owner = next((o["name"] for r in rows for o in r["owners"] if o["user_id"] == int(owner)), owner)
         out.append(f"Porteur : {owner}")
     if filters.get("status"):
-        out.append("Statut : " + ", ".join(STATUS_LABELS[s] for s in filters["status"]))
+        out.append("Statut : " + ", ".join(PORTFOLIO_STATUS[s] for s in filters["status"]))
+    if filters.get("health"):
+        out.append("Santé : " + ", ".join(HEALTH_LABELS[h] for h in filters["health"]))
     if filters.get("from") or filters.get("to"):
         start = filters["from"].strftime("%d/%m/%Y") if filters.get("from") else "…"
         end = filters["to"].strftime("%d/%m/%Y") if filters.get("to") else "…"
@@ -567,7 +748,8 @@ def filter_options(rows) -> dict:
         "owners": [{"value": v, "label": label} for v, label in sorted(owners.items(), key=lambda kv: key(kv[1]))],
         "projects": [{"value": pk, "label": name} for pk, name in sorted(projects.items(), key=lambda kv: key(kv[1]))],
         "workspaces": [{"value": pk, "label": name} for pk, name in sorted(workspaces.items(), key=lambda kv: kv[1])],
-        "statuses": [{"value": k, "label": label} for k, label in STATUS_LABELS.items()],
+        "statuses": [{"value": k, "label": PORTFOLIO_STATUS[k]} for k in STATUS_LABELS],
+        "health": [{"value": k, "label": label} for k, label in HEALTH_LABELS.items()],
         "alerts": [{"value": k, "label": ALERT_LABELS[k]} for k in ALERT_FILTERS],
     }
 
@@ -579,11 +761,49 @@ PROGRESS_BUCKETS = (("0 %", 0, 0), ("1–25 %", 1, 25), ("26–50 %", 26, 50), (
                     ("76–99 %", 76, 99), ("100 %", 100, 100))
 
 
-def summarize(rows, today=None) -> dict:
+UPCOMING_LIMIT = 15
+HEALTH_ORDER = ("done", "on_track", "soon", "blocked", "late", "suspended", "cancelled")
+
+
+def _people_load(rows, time=None) -> list[dict]:
+    """
+    « Charge par collaborateur » du tableau de bord : lignes portées (dont en cours), participations,
+    actions ouvertes et en retard des lignes portées, alertes ouvertes ; heures et taux d'occupation
+    de la période si ``time`` (``time_summary``) est fourni.
+    """
+    people: dict[str, dict] = {}
+
+    def entry(person):
+        ident = f"u{person['user_id']}" if person.get("user_id") else f"n:{key(person['name'])}"
+        return people.setdefault(ident, {
+            "key": ident, "name": person["name"], "user_id": person.get("user_id"), "carried": 0,
+            "carried_active": 0, "participations": 0, "actions_open": 0, "actions_late": 0, "alerts_open": 0,
+            "hours": 0.0, "occupation": None,
+        })
+
+    for r in rows:
+        for owner in r["owners"]:
+            e = entry(owner)
+            e["carried"] += 1
+            e["carried_active"] += r["status_key"] == "en_cours"
+            e["actions_open"] += r["actions_open"]
+            e["actions_late"] += r["actions_late"]
+            e["alerts_open"] += len(r["alerts"])
+        for person in r["participants"]:
+            entry(person)["participations"] += 1
+    if time:
+        for person in time["people"]:
+            e = entry(person)
+            e["hours"], e["occupation"] = person["hours"], person["occupation"]
+    return sorted(people.values(), key=lambda e: (-e["carried"], -e["participations"], -e["hours"], key(e["name"])))
+
+
+def summarize(rows, today=None, time=None) -> dict:
     today = today or timezone.localdate()
     projects = [r for r in rows if r["kind"] == "project"]
     tasks = [r for r in rows if r["kind"] == "task"]
     live = [r for r in projects if r["status_key"] != "annule"]
+    active = [r for r in rows if r["status_key"] == "en_cours"]
     open_tasks = sum(len(r["next"]) for r in rows) + sum(1 for r in tasks if r["status_key"] not in CLOSED)
     late_tasks = sum(1 for r in rows for i in r["next"] if i["late"]) + sum(1 for r in tasks if r["late"])
     kpis = {
@@ -599,6 +819,24 @@ def summarize(rows, today=None) -> dict:
         "tasks_open": open_tasks,
         "tasks_late": late_tasks,
         "activities_total": len(tasks),
+        # Tableau de bord du classeur v2 (projets ET tâches du portefeuille).
+        "items_total": len(rows),
+        "items_active": sum(1 for r in rows if r["status_key"] == "en_cours"),
+        "items_active_zero": sum(1 for r in rows if r["status_key"] == "en_cours" and r["progress"] == 0),
+        "items_done": sum(1 for r in rows if r["status_key"] == "realise"),
+        "items_suspended": sum(1 for r in rows if r["status_key"] == "suspendu"),
+        "items_progress_avg": round(sum(r["progress"] for r in active) / len(active)) if active else 0,
+        "health_late": sum(1 for r in rows if r["health"] == "late"),
+        "health_blocked": sum(1 for r in rows if r["health"] == "blocked"),
+        "actions_done": sum(r["actions_done"] for r in rows),
+        "actions_open": sum(r["actions_open"] for r in rows),
+        "actions_unplanned": sum(r["actions_unplanned"] for r in rows),
+        "actions_late": sum(r["actions_late"] for r in rows),
+        "actions_soon": sum(r["actions_soon"] for r in rows),
+        "alerts_open": sum(len(r["alerts"]) for r in rows),
+        "alerts_resolved": sum(r["alerts_resolved_count"] for r in rows),
+        "checks_failed": sum(1 for r in rows if r["checks"]),
+        "hours_rows": round(sum(r["period_hours"] for r in rows), 2),
     }
 
     by_company: Counter = Counter()
@@ -633,8 +871,183 @@ def summarize(rows, today=None) -> dict:
         "workload": sorted(workload.values(), key=lambda e: -(e["projects"] + e["tasks"]))[:12],
         "alerts": [{"key": k, "label": SEVERITY_LABELS[k], "value": severities.get(k, 0)} for k in SEVERITY_ORDER]
         + [{"key": "DECISION", "label": "Décision attendue", "value": severities.get("DECISION", 0)}],
+        "by_health": [{"key": k, "label": HEALTH_LABELS[k], "value": sum(1 for r in rows if r["health"] == k)}
+                      for k in HEALTH_ORDER],
     }
-    return {"kpis": kpis, "charts": charts}
+    return {"kpis": kpis, "charts": charts, "entities": _entities(rows), "people": _people_load(rows, time),
+            "upcoming": _upcoming(rows), "attention": _attention(rows)}
+
+
+def _entities(rows) -> list[dict]:
+    """« Synthèse par entité » : une ligne par entreprise (« Sans entité » sinon), total en dernier."""
+    groups: dict[str, list] = defaultdict(list)
+    for r in rows:
+        for name in r["companies"] or ["Sans entité"]:
+            groups[name].append(r)
+
+    def line(label, items):
+        return {
+            "label": label,
+            "projects": sum(1 for r in items if r["kind"] == "project"),
+            "tasks": sum(1 for r in items if r["kind"] == "task"),
+            "active": sum(1 for r in items if r["status_key"] == "en_cours"),
+            "done": sum(1 for r in items if r["status_key"] == "realise"),
+            "progress_avg": round(sum(r["progress"] for r in items) / len(items)) if items else 0,
+            "actions_open": sum(r["actions_open"] for r in items),
+            "actions_late": sum(r["actions_late"] for r in items),
+            "alerts_open": sum(len(r["alerts"]) for r in items),
+            "hours": round(sum(r["period_hours"] for r in items), 2),
+            "late": sum(1 for r in items if r["health"] == "late"),
+            "blocked": sum(1 for r in items if r["health"] == "blocked"),
+        }
+
+    out = [line(name, items) for name, items in sorted(groups.items(), key=lambda kv: (kv[0] == "Sans entité", key(kv[0])))]
+    if out:
+        out.append({**line("Total", rows), "total": True})
+    return out
+
+
+def _upcoming(rows, limit=UPCOMING_LIMIT) -> list[dict]:
+    """« Prochaines échéances & actions en retard » : actions ouvertes datées, de la plus ancienne échéance."""
+    items = [(i["due_effective"], i, r) for r in rows if r["status_key"] not in CLOSED
+             for i in r["next"] if i["due_effective"]]
+    items.sort(key=lambda t: (t[0], t[2]["ref"], t[1]["text"]))
+    return [{
+        "due": due, "days_left": i["days_left"], "ref": r["ref"], "row_id": r["id"], "title": r["title"],
+        "action": i["text"], "task_id": i["id"], "owner": r["owners"][0]["name"] if r["owners"] else "",
+        "status": i["action_status"], "status_label": i["action_status_label"], "inherited": i["due_inherited"],
+    } for due, i, r in items[:limit]]
+
+
+def _attention(rows) -> list[dict]:
+    """« Projets / tâches nécessitant une attention » : en retard ou bloqués, alerte principale sinon contrôle."""
+    order = {"late": 0, "blocked": 1}
+    flagged = sorted((r for r in rows if r["health"] in order), key=lambda r: (order[r["health"]], r["ref"]))
+    return [{
+        "row_id": r["id"], "ref": r["ref"], "title": r["title"], "companies": r["companies"], "progress": r["progress"],
+        "health": r["health"], "health_label": r["health_label"],
+        "reason": r["main_alert"] or (r["control"] if r["control"] != "OK" else ""),
+    } for r in flagged]
+
+
+# ---------------------------------------------------------------------------
+# Temps saisi : suivi quotidien et analyse (onglets « Suivi quotidien » / « Analyse temps »)
+# ---------------------------------------------------------------------------
+WEEKDAYS = ("Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim")
+DAILY_DAYS = 31  # grille jour par jour : 31 derniers jours de la période au plus
+
+
+def weekly_capacity() -> float:
+    """Capacité hebdomadaire par collaborateur (base du taux d'occupation), 40 h par défaut."""
+    try:
+        value = float(getattr(settings, "DEVFLOW_WEEKLY_CAPACITY_HOURS", 40))
+    except (TypeError, ValueError):
+        value = 40.0
+    return value if value > 0 else 40.0
+
+
+def _week(day) -> tuple[str, str]:
+    year, week, _ = day.isocalendar()
+    return f"{year}-W{week:02d}", f"S{week:02d} {year}"
+
+
+def time_summary(scope, user, rows, period, today=None) -> dict:
+    """
+    Saisies de temps de la période, sur le périmètre (espaces « tous les projets » ; ses seules
+    saisies dans les espaces « mes projets »). Heures par collaborateur et par semaine, jours ouvrés
+    écoulés sans saisie (aujourd'hui exclu), journées incomplètes, brouillons, taux d'occupation, et
+    heures hors des lignes du suivi (« hors portefeuille »). Collaborateurs : ceux qui ont saisi du
+    temps et les porteurs / participants (comptes DevFlow) des lignes ouvertes.
+    """
+    today = today or timezone.localdate()
+    start, end = period
+    capacity_week = weekly_capacity()
+    capacity_day = capacity_week / 5
+    empty = {"period": {"start": start.isoformat(), "end": end.isoformat()}, "capacity_week": capacity_week,
+             "capacity_day": capacity_day, "working_days": 0, "hours_total": 0.0, "hours_outside": 0.0,
+             "entries": 0, "drafts": 0, "last_entry": None, "expected": 0, "missing_days": 0, "completion": None,
+             "hours_per_day": None, "weeks": [], "people": [], "daily": []}
+    if not scope["full"] and not scope["assigned"]:
+        return empty
+    allowed = Q(workspace_id__in=scope["full"])
+    if scope["assigned"] and user is not None:
+        allowed |= Q(workspace_id__in=scope["assigned"], user=user)
+    entries = dm.TimesheetEntry.objects.order_by().filter(allowed, entry_date__gte=start, entry_date__lte=end,
+                                                          hours__gt=0)
+    tracked = {r["project"]["id"] for r in rows}
+    per_day = defaultdict(lambda: {"hours": 0.0, "entries": 0, "drafts": 0})
+    outside = 0.0
+    for uid, day, pid, hours, n, drafts in (
+            entries.values("user_id", "entry_date", "project_id")
+            .annotate(h=Sum("hours"), n=Count("id"),
+                      d=Count("id", filter=Q(approval_status=dm.TimesheetEntry.ApprovalStatus.DRAFT)))
+            .values_list("user_id", "entry_date", "project_id", "h", "n", "d")):
+        bucket = per_day[(uid, day)]
+        bucket["hours"] += float(hours or 0)
+        bucket["entries"] += n
+        bucket["drafts"] += drafts or 0
+        if pid not in tracked:
+            outside += float(hours or 0)
+
+    user_ids = {uid for uid, _day in per_day}
+    if scope["full"]:
+        for r in rows:
+            if r["status_key"] in CLOSED:
+                continue
+            user_ids.update(p["user_id"] for p in (*r["owners"], *r["participants"]) if p.get("user_id"))
+    elif user is not None:
+        user_ids = {user.pk}
+    users = {u.pk: u for u in get_user_model().objects.filter(pk__in=user_ids)}
+
+    last_day = min(end, today - timedelta(days=1))
+    working = [start + timedelta(days=i) for i in range(max(0, (last_day - start).days + 1))
+               if (start + timedelta(days=i)).weekday() < 5]
+    weeks, day = {}, start
+    while day <= end:
+        k, label = _week(day)
+        weeks.setdefault(k, label)
+        day += timedelta(days=7 - day.weekday())  # lundi suivant
+    people = []
+    for uid, person in users.items():
+        days = {d: b for (u, d), b in per_day.items() if u == uid}
+        hours = sum(b["hours"] for b in days.values())
+        by_week: dict[str, float] = defaultdict(float)
+        for d, b in days.items():
+            by_week[_week(d)[0]] += b["hours"]
+        missing = sum(1 for d in working if d not in days)
+        partial = sum(1 for d in working if d in days and days[d]["hours"] < capacity_day)
+        people.append({
+            "user_id": uid, "name": _name(person), "hours": round(hours, 2),
+            "entries": sum(b["entries"] for b in days.values()), "drafts": sum(b["drafts"] for b in days.values()),
+            "days_missing": missing, "days_partial": partial,
+            "occupation": round(hours / (len(working) * capacity_day), 3) if working else None,
+            "last_entry": max(days).isoformat() if days else None,
+            "weeks": {k: round(v, 2) for k, v in by_week.items()},
+        })
+    people.sort(key=lambda p: (-p["hours"], key(p["name"])))
+    daily_start = max(start, end - timedelta(days=DAILY_DAYS - 1))
+    daily = []
+    for i in range((end - daily_start).days + 1):
+        d = daily_start + timedelta(days=i)
+        daily.append({
+            "date": d.isoformat(), "weekday": WEEKDAYS[d.weekday()], "workday": d.weekday() < 5,
+            "elapsed": d <= last_day,
+            "hours": {str(uid): round(per_day[(uid, d)]["hours"], 2) for uid in users if (uid, d) in per_day},
+        })
+    hours_total = sum(p["hours"] for p in people)
+    expected = len(working) * len(people)
+    missing = sum(p["days_missing"] for p in people)
+    last_entry = max((p["last_entry"] for p in people if p["last_entry"]), default=None)
+    return {
+        **empty,
+        "working_days": len(working), "hours_total": round(hours_total, 2), "hours_outside": round(outside, 2),
+        "entries": sum(p["entries"] for p in people), "drafts": sum(p["drafts"] for p in people),
+        "last_entry": last_entry, "expected": expected, "missing_days": missing,
+        "completion": round(1 - missing / expected, 3) if expected else None,
+        "hours_per_day": round(hours_total / expected, 2) if expected else None,
+        "weeks": [{"key": k, "label": label} for k, label in sorted(weeks.items())],
+        "people": people, "daily": daily,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1335,12 @@ EXPORT_MODES = {
     "full": "Suivi complet des projets sélectionnés",
     "period": "Activités réalisées pendant la période",
 }
+# Mise en page : classeur de l'équipe (Portefeuille, Actions, Alertes…) ou feuille « PROJET » historique.
+EXPORT_LAYOUTS = {
+    "suivi": "Classeur de suivi (tableau de bord, portefeuille, actions, alertes, temps)",
+    "direction": "Feuille Direction (format historique « PROJET »)",
+}
+DEFAULT_LAYOUT = "suivi"
 MAX_EXPORT_PROJECTS = 500
 MAX_EXPORT_YEARS = 5
 MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
@@ -981,8 +1400,11 @@ def parse_export_request(data) -> dict:
     mode = data.get("mode")
     if mode not in EXPORT_MODES:
         raise TrackingFilterError("Mode d'export invalide.")
+    layout = data.get("layout") or DEFAULT_LAYOUT
+    if layout not in EXPORT_LAYOUTS:
+        raise TrackingFilterError("Mise en page d'export invalide.")
     start, end, label = _export_period(data.get("period"))
-    return {"projects": ids, "mode": mode, "start": start, "end": end, "label": label}
+    return {"projects": ids, "mode": mode, "start": start, "end": end, "label": label, "layout": layout}
 
 
 def _day_of(value):
@@ -1117,6 +1539,7 @@ def export_selection(scope, user, spec, projects, *, today=None, now=None) -> tu
         rows = kept
     names = [p["name"] for p in projects]
     shown = ", ".join(names[:3]) + (f", … (+ {len(names) - 3})" if len(names) > 3 else "")
+    layout = spec.get("layout") or DEFAULT_LAYOUT
     filter_lines = [
         f"Mode : {EXPORT_MODES[mode]}",
         f"Période : {spec['label']} ({start:%d/%m/%Y} → {end:%d/%m/%Y})",
@@ -1140,8 +1563,17 @@ def export_selection(scope, user, spec, projects, *, today=None, now=None) -> tu
                      "enregistrement dans DevFlow (historique importé). Avancement, statut, risques et décisions : "
                      "valeurs connues à la date d'export."),
     ]
-    content = export_xlsx(rows, user=user, scope_text=scope_label(scope), filter_lines=filter_lines,
-                          period=(start, end), now=now, extra_info=extra_info)
+    if layout == "direction":
+        content = export_xlsx(rows, user=user, scope_text=scope_label(scope), filter_lines=filter_lines,
+                              period=(start, end), now=now, extra_info=extra_info)
+    else:
+        from project.services import tracking_workbook as workbook
+
+        time = time_summary(scope, user, rows, (start, end), today=as_of)
+        content = workbook.export_workbook(
+            rows, user=user, scope_text=scope_label(scope), filter_lines=filter_lines, period=(start, end),
+            time=time, entries=workbook.time_entries(scope, user, rows, (start, end)), now=now, today=as_of,
+            extra_info=extra_info)
     return content, len(rows)
 
 

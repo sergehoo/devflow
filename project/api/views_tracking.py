@@ -5,6 +5,7 @@ Chantier « pilotage » — Suivi Pôle Développement (frontend React).
 * ``tracking/export/`` : export Excel « Direction » et rapports PDF, mêmes filtres ;
 * ``tracking/brief/`` : synthèse factuelle (GET) ou reformulée par l'IA (POST) ;
 * ``tracking/projects/<id>/`` : synthèse d'un projet (fiche projet) ;
+* ``tracking/alerts/<risk|decision>/<id>/`` : lever / rouvrir une alerte du registre ;
 * ``tracking/imports/…`` : assistant d'import du classeur de suivi.
 
 Sécurité : le périmètre vient exclusivement de ``tracking_board.board_scope``
@@ -34,6 +35,7 @@ from project.services.rbac import rbac_workspace_ids
 from project.utils.workspaces import get_user_workspace_ids, user_can_access_workspace, users_in_workspaces
 
 IMPORT_RIGHT = "project.create"
+ALERT_RIGHT = "project.edit"  # lever / rouvrir une alerte du registre
 MAX_ITEMS = 40  # éléments par cellule renvoyés à l'écran (le total reste indiqué)
 
 
@@ -81,16 +83,20 @@ class TrackingBoardView(APIView):
     def get(self, request):
         scope = _scope(request)
         filters = _filters(request)
-        rows = board.build_rows(scope, request.user, period=board.time_period(filters))
+        period = board.time_period(filters)
+        rows = board.build_rows(scope, request.user, period=period)
         visible = board.apply_filters(rows, filters)
+        time = board.time_summary(scope, request.user, rows, period)
         return Response({
             "rows": [_row(r) for r in visible],
             "count": len(visible), "total": len(rows),
-            **board.summarize(visible),
+            **board.summarize(visible, time=time),
+            "time": time,
             "options": board.filter_options(rows),
             "filters": board.describe_filters(filters, rows),
             "scope": {"label": board.scope_label(scope), "restricted": bool(scope["assigned"])},
             "can_import": bool(_import_workspaces(request.user)),
+            "can_resolve": bool(rbac_workspace_ids(request.user, ALERT_RIGHT)),
             "generated_at": timezone.now().isoformat(),
         })
 
@@ -131,8 +137,10 @@ class TrackingExportProjectsView(APIView):
 
 class TrackingExportView(APIView):
     """
-    GET : ``?fmt=xlsx`` (défaut) ou ``?fmt=pdf&variant=direction|weekly|monthly``, avec les filtres de l'écran.
-    POST : classeur Excel des projets cochés, pour une période et un mode (fenêtre d'export).
+    GET : ``?fmt=xlsx`` (défaut, ``&layout=suivi|direction``) ou ``?fmt=pdf&variant=direction|weekly|monthly``,
+    avec les filtres de l'écran. ``layout=suivi`` (défaut) : classeur de l'équipe (tableau de bord, portefeuille,
+    actions, alertes, temps) ; ``layout=direction`` : feuille « PROJET » historique.
+    POST : classeur Excel des projets cochés, pour une période, un mode et une mise en page (fenêtre d'export).
     """
 
     permission_classes = [permissions.IsAuthenticated]
@@ -165,7 +173,8 @@ class TrackingExportView(APIView):
         filters = _filters(request)
         fmt = request.query_params.get("fmt") or "xlsx"
         variant = request.query_params.get("variant") or "direction"
-        if fmt not in ("xlsx", "pdf") or variant not in board.REPORTS:
+        layout = request.query_params.get("layout") or board.DEFAULT_LAYOUT
+        if fmt not in ("xlsx", "pdf") or variant not in board.REPORTS or layout not in board.EXPORT_LAYOUTS:
             raise ValidationError({"detail": "Format d'export inconnu."})
         period = board.time_period(filters)
         rows = board.build_rows(scope, request.user, period=period)
@@ -173,9 +182,18 @@ class TrackingExportView(APIView):
             "user": request.user, "scope_text": board.scope_label(scope),
             "filter_lines": board.describe_filters(filters, rows),
         }
-        rows = board.apply_filters(rows, filters)
+        all_rows, rows = rows, board.apply_filters(rows, filters)
         stamp = timezone.localdate().isoformat()
-        if fmt == "xlsx":
+        if fmt == "xlsx" and layout == "suivi":
+            from project.services import tracking_workbook as workbook
+
+            time = board.time_summary(scope, request.user, all_rows, period)
+            content = workbook.export_workbook(
+                rows, period=period, time=time, entries=workbook.time_entries(scope, request.user, all_rows, period),
+                **context)
+            name = f"Suivi_Pole_Developpement_{stamp}.xlsx"
+            mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif fmt == "xlsx":
             content = board.export_xlsx(rows, period=period, **context)
             name = f"Suivi_Pole_Developpement_{stamp}.xlsx"
             mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -234,6 +252,61 @@ class TrackingProjectView(APIView):
                         "type": a.get_activity_type_display(), "created_at": a.created_at.isoformat()}
                        for a in activity],
         })
+
+
+class TrackingAlertView(APIView):
+    """
+    Registre des alertes : ``{"action": "resolve" | "reopen"}``.
+
+    * risque : « Levée » = statut clos (date de levée posée par ``Risk.save``), « rouverte » = ouvert ;
+    * décision en attente : « Levée » = décision validée (par l'utilisateur, maintenant).
+
+    Objet d'un autre espace de travail ou hors du périmètre du suivi : 404. Droit ``project.edit``
+    dans l'espace de l'alerte requis (403 sinon).
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request, kind, pk):
+        action = request.data.get("action") if isinstance(request.data, dict) else None
+        if action not in ("resolve", "reopen"):
+            raise ValidationError({"action": "Action attendue : « resolve » ou « reopen »."})
+        workspaces = get_user_workspace_ids(request.user)
+        if kind == "risk":
+            obj = dm.Risk.objects.filter(pk=pk, workspace_id__in=workspaces, is_archived=False).first()
+            project_ids = [obj.project_id] if obj else []
+        elif kind == "decision":
+            obj = dm.MeetingDecision.objects.filter(pk=pk, workspace_id__in=workspaces, is_archived=False).first()
+            project_ids = list(obj.projects.values_list("id", flat=True)) if obj else []
+        else:
+            raise NotFound()
+        scope = board.board_scope(request.user)
+        if obj is None or not any(board.visible_project(scope, request.user, p) for p in project_ids):
+            raise NotFound()
+        if obj.workspace_id not in rbac_workspace_ids(request.user, ALERT_RIGHT):
+            raise PermissionDenied("Vous ne pouvez pas modifier les alertes de cet espace.")
+        if kind == "risk":
+            obj.status = dm.Risk.Status.CLOSED if action == "resolve" else dm.Risk.Status.OPEN
+            obj.save(update_fields=["status", "updated_at"])
+            state = "resolved" if obj.status in dm.Risk.RESOLVED else "open"
+            resolved_on = obj.resolved_on.isoformat() if obj.resolved_on else None
+        else:
+            if action == "resolve":
+                obj.status, obj.decided_at, obj.decided_by = dm.MeetingDecision.Status.VALIDATED, timezone.now(), request.user
+            else:
+                obj.status = dm.MeetingDecision.Status.PENDING
+            obj.save(update_fields=["status", "decided_at", "decided_by", "updated_at"])
+            state = "open" if obj.status == dm.MeetingDecision.Status.PENDING else "resolved"
+            resolved_on = timezone.localdate().isoformat() if state == "resolved" else None
+        dm.ActivityLog.objects.create(
+            workspace_id=obj.workspace_id, actor=request.user, project_id=project_ids[0] if project_ids else None,
+            task_id=obj.task_id, activity_type=dm.ActivityLog.ActivityType.PROJECT_UPDATED,
+            title=f"Alerte {'levée' if state == 'resolved' else 'rouverte'} : {obj.title[:150]}",
+            description=obj.title, metadata={"source": "tracking_board", "kind": "alert_" + action, "alert": kind},
+        )
+        return Response({"id": obj.pk, "type": kind, "state": state,
+                         "state_label": board.ALERT_STATE_LABELS[state], "resolved_on": resolved_on})
 
 
 # ---------------------------------------------------------------------------

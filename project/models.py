@@ -1417,6 +1417,10 @@ class Task(TimeStampedModel, SoftDeleteModel):
     backlog_item = models.ForeignKey(BacklogItem, on_delete=models.SET_NULL, null=True, blank=True,
                                      related_name="tasks")
     parent = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="subtasks")
+    code = models.CharField(
+        max_length=30, blank=True, default="",
+        help_text="Référence de suivi (ex. « T01 » du portefeuille du Pôle Développement).",
+    )
     title = models.CharField(max_length=220)
     description = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.TODO)
@@ -1667,9 +1671,16 @@ class Risk(TimeStampedModel, SoftDeleteModel):
     impact_score = models.PositiveSmallIntegerField(default=0)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                               related_name="owned_risks")
-    mitigation_plan = models.TextField(blank=True)
+    mitigation_plan = models.TextField(blank=True, help_text="Décision ou action attendue pour lever l'alerte.")
     due_date = models.DateField(null=True, blank=True)
     escalated_at = models.DateTimeField(null=True, blank=True)
+    # Registre des alertes du suivi : responsable de la décision (nom libre, souvent hors DevFlow :
+    # « Achats », « Port Autonome »), date de signalement et date de levée.
+    decision_owner = models.CharField(max_length=160, blank=True)
+    reported_on = models.DateField(null=True, blank=True)
+    resolved_on = models.DateField(null=True, blank=True)
+
+    RESOLVED = ("MITIGATED", "CLOSED")
 
     class Meta:
         ordering = ["-created_at"]
@@ -1697,6 +1708,14 @@ class Risk(TimeStampedModel, SoftDeleteModel):
                 self.workspace = self.project.workspace
             elif self.task_id:
                 self.workspace = self.task.workspace
+        # Alerte levée (maîtrisée ou close) : date de levée posée une fois ; rouverte : effacée.
+        if self.status in self.RESOLVED:
+            if not self.resolved_on:
+                self.resolved_on = timezone.localdate()
+        else:
+            self.resolved_on = None
+        if kwargs.get("update_fields") is not None and "status" in kwargs["update_fields"]:
+            kwargs["update_fields"] = list(dict.fromkeys([*kwargs["update_fields"], "resolved_on"]))
 
         self.full_clean()
         super().save(*args, **kwargs)
@@ -3068,6 +3087,7 @@ class ProjectStakeholder(TimeStampedModel):
 
     class Role(models.TextChoices):
         PORTEUR = "PORTEUR", "Porteur"
+        PARTICIPANT = "PARTICIPANT", "Participant"
         INTERLOCUTEUR = "INTERLOCUTEUR", "Interlocuteur"
 
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="stakeholders")

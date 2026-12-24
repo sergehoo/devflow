@@ -1,10 +1,11 @@
 /**
  * Pilotage › Suivi Pôle Développement.
- * Vue consolidée (lecture seule) des projets et activités : remplace le classeur Excel
- * de suivi. Les lignes, indicateurs et filtres sont calculés par Django sur le périmètre
- * RBAC de l'utilisateur ; l'écran ne stocke aucune donnée propre.
+ * Vue consolidée des projets et activités, calquée sur le classeur de suivi de l'équipe
+ * (Tableau de bord, Portefeuille, Actions, Alertes, Suivi quotidien / Analyse temps).
+ * Les lignes, indicateurs (santé, contrôles, échéances) et filtres sont calculés par
+ * Django sur le périmètre RBAC de l'utilisateur ; l'écran ne stocke aucune donnée propre.
  */
-import { ChevronDown, ChevronRight, FileDown, FileUp, Search, Sparkles } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, FileDown, FileSpreadsheet, FileUp, Search, Sparkles } from "lucide-react";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
@@ -25,8 +26,9 @@ import {
   type ExportVariant, type FilterKey, type TrackingBoard, type TrackingFilters, type TrackingRow,
 } from "./api";
 import { ExportTrackingButton } from "./ExportTrackingButton";
-import { alertTone, STATUS_TONE } from "./format";
+import { alertTone, HEALTH_TONE, STATUS_TONE } from "./format";
 import { Progress, RowDetail } from "./ui";
+import { ActionsView, AlertsView, SynthesisView, TimeView } from "./views";
 
 const PAGE_SIZE = 25;
 
@@ -39,6 +41,12 @@ const SEVERITY_BAR: Record<string, string> = {
 const PROGRESS_RANGES = [["0-0", "Non démarré (0 %)"], ["1-49", "1 à 49 %"], ["50-99", "50 à 99 %"], ["100-100", "Terminé (100 %)"]] as const;
 
 const REPORTS: [ExportVariant, string][] = [["direction", "Rapport Direction"], ["weekly", "Rapport hebdomadaire"], ["monthly", "Rapport mensuel"]];
+
+/** Onglets du suivi (paramètre d'URL « vue »), dans l'ordre du classeur. */
+const VIEWS = [
+  ["portefeuille", "Portefeuille"], ["actions", "Actions"], ["alertes", "Alertes"], ["synthese", "Synthèse"], ["temps", "Temps & saisies"],
+] as const;
+type ViewKey = (typeof VIEWS)[number][0];
 
 function Kpi({ label, value, hint, tone, active, onClick }: {
   label: string; value: ReactNode; hint?: string; tone?: "danger" | "warning" | "success"; active?: boolean; onClick?: () => void;
@@ -142,8 +150,8 @@ function Brief({ filters }: { filters: TrackingFilters }) {
           <p className="text-sm text-muted-foreground">Aucun point d'attention sur ce périmètre.</p>
         ) : (
           <ul className="space-y-1.5 text-sm">
-            {shown.facts.map((f) => (
-              <li key={f.kind} className="flex gap-2"><span className="mt-2 size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />{f.text}</li>
+            {shown.facts.map((f, i) => (
+              <li key={`${f.kind}-${i}`} className="flex gap-2"><span className="mt-2 size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />{f.text}</li>
             ))}
           </ul>
         )}
@@ -152,25 +160,36 @@ function Brief({ filters }: { filters: TrackingFilters }) {
   );
 }
 
-function Late({ row }: { row: TrackingRow }) {
-  if (row.late) return <Pill tone="danger">{row.days_late} j</Pill>;
-  if (row.due_soon) return <Pill tone="warning">Proche</Pill>;
-  return <span className="text-muted-foreground">—</span>;
+function Health({ row }: { row: TrackingRow }) {
+  return (
+    <div className="space-y-1">
+      <Pill tone={HEALTH_TONE[row.health]} className="whitespace-nowrap">{row.health_label}</Pill>
+      {row.late && <p className="text-xs font-semibold text-destructive">{row.days_late} j de retard</p>}
+    </div>
+  );
 }
 
-const first = (texts: string[]) => texts[0] ?? "";
+function Control({ row }: { row: TrackingRow }) {
+  if (row.checks.length === 0) return <span className="text-xs text-success">OK</span>;
+  return (
+    <span className="inline-flex items-start gap-1 text-xs text-destructive" title={row.checks.join("\n")}>
+      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+      <span>{row.checks[0]}{row.checks.length > 1 && ` (+${row.checks.length - 1})`}</span>
+    </span>
+  );
+}
 
 function BoardTable({ rows }: { rows: TrackingRow[] }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <div className="overflow-x-auto rounded-[22px] border border-transparent bg-card shadow-card dark:border-border">
-      <table className="w-full min-w-[1180px] text-sm">
-        <caption className="sr-only">Suivi consolidé des projets et activités</caption>
+      <table className="w-full min-w-[1240px] text-sm">
+        <caption className="sr-only">Portefeuille : suivi consolidé des projets et activités</caption>
         <thead className="border-b bg-muted text-left text-[11px] uppercase tracking-wider text-muted-foreground">
           <tr>
             <th scope="col" className="w-9 px-2 py-3"><span className="sr-only">Détail</span></th>
-            {["Entreprise", "Projet / activité", "Porteur", "Interlocuteurs", "Avancement", "Statut", "Début", "Échéance",
-              "Actions réalisées", "Prochaines actions", "Alertes / décisions", "Retard"].map((h) => (
+            {["Réf.", "Projet / tâche", "Entité", "Porteur", "Avancement", "Statut", "Santé", "Fin prévue", "Prochaine échéance",
+              "Actions", "Alertes / décisions", "Contrôle"].map((h) => (
               <th key={h} scope="col" className="px-3 py-3 font-semibold">{h}</th>
             ))}
           </tr>
@@ -187,26 +206,36 @@ function BoardTable({ rows }: { rows: TrackingRow[] }) {
                       {expanded ? <ChevronDown /> : <ChevronRight />}
                     </Button>
                   </td>
-                  <td className="px-3 py-3">{r.companies.length ? r.companies.join(", ") : <span className="text-muted-foreground">—</span>}</td>
+                  <td className="whitespace-nowrap px-3 py-3 font-semibold" title={r.ref_is_code ? undefined : "Aucune référence de suivi saisie : identifiant DevFlow"}>
+                    <span className={cn(!r.ref_is_code && "text-muted-foreground")}>{r.ref}</span>
+                  </td>
                   <td className="max-w-[18rem] px-3 py-3">
                     <Link to={r.url} className="font-medium hover:text-brand">{r.title}</Link>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      {r.kind === "project" ? "Projet" : `Activité · ${r.project.name}`}
+                      {r.kind === "project" ? "Projet" : `Tâche · ${r.project.name}`}
                     </p>
                   </td>
-                  <td className="px-3 py-3">{r.owners.length ? r.owners.map((o) => o.name).join(", ") : <span className="text-muted-foreground">Non attribué</span>}</td>
-                  <td className="max-w-[12rem] px-3 py-3 text-muted-foreground">{r.contacts.join(", ") || "—"}</td>
-                  <td className="w-32 px-3 py-3"><Progress value={r.progress} label={`Avancement de ${r.title}`} /></td>
-                  <td className="px-3 py-3"><Pill tone={STATUS_TONE[r.status_key]}>{r.sheet_status}</Pill></td>
-                  <td className="whitespace-nowrap px-3 py-3">{formatDate(r.start)}</td>
-                  <td className={cn("whitespace-nowrap px-3 py-3", r.late && "font-semibold text-destructive")}>{formatDate(r.end)}</td>
-                  <td className="max-w-[14rem] px-3 py-3">
-                    <span className="font-semibold tabular-nums">{r.done_count}</span>
-                    {r.done_count > 0 && <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{r.done[r.done.length - 1]?.text}</p>}
+                  <td className="px-3 py-3">{r.companies.length ? r.companies.join(", ") : <span className="text-muted-foreground">—</span>}</td>
+                  <td className="max-w-[12rem] px-3 py-3">
+                    {r.owners.length ? r.owners.map((o) => o.name).join(", ") : <span className="text-muted-foreground">Non attribué</span>}
+                    {r.participants.length > 0 && (
+                      <p className="mt-0.5 truncate text-xs text-muted-foreground" title={r.participants.map((p) => p.name).join(", ")}>
+                        + {r.participants.length} participant{r.participants.length > 1 ? "s" : ""}
+                      </p>
+                    )}
                   </td>
-                  <td className="max-w-[14rem] px-3 py-3">
-                    <span className="font-semibold tabular-nums">{r.next_count}</span>
-                    {r.next_count > 0 && <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{first(r.next.map((n) => n.text))}</p>}
+                  <td className="w-32 px-3 py-3"><Progress value={r.progress} label={`Avancement de ${r.title}`} /></td>
+                  <td className="px-3 py-3"><Pill tone={STATUS_TONE[r.status_key]} className="whitespace-nowrap">{r.portfolio_status}</Pill></td>
+                  <td className="px-3 py-3"><Health row={r} /></td>
+                  <td className={cn("whitespace-nowrap px-3 py-3", r.late && "font-semibold text-destructive")}>
+                    {formatDate(r.end)}
+                    {r.days_left != null && r.days_left >= 0 && <p className="text-xs font-normal text-muted-foreground">J-{r.days_left}</p>}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-3">{formatDate(r.next_due)}</td>
+                  <td className="px-3 py-3 text-xs">
+                    <p><span className="font-semibold tabular-nums text-foreground">{r.actions_done}</span> menée(s)</p>
+                    <p><span className="font-semibold tabular-nums text-foreground">{r.actions_open}</span> à mener</p>
+                    {r.actions_late > 0 && <p className="font-semibold text-destructive">{r.actions_late} en retard</p>}
                   </td>
                   <td className="max-w-[14rem] px-3 py-3">
                     {r.alerts.length === 0 ? <span className="text-muted-foreground">—</span> : (
@@ -216,11 +245,20 @@ function BoardTable({ rows }: { rows: TrackingRow[] }) {
                       </div>
                     )}
                   </td>
-                  <td className="px-3 py-3"><Late row={r} /></td>
+                  <td className="max-w-[12rem] px-3 py-3"><Control row={r} /></td>
                 </tr>
                 {expanded && (
                   <tr className="bg-muted/40">
                     <td colSpan={13} className="px-5 py-4">
+                      <dl className="mb-4 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 xl:grid-cols-4">
+                        <div><dt className="text-xs text-muted-foreground">Participants</dt><dd>{r.participants.map((p) => p.name).join(", ") || "—"}</dd></div>
+                        <div><dt className="text-xs text-muted-foreground">Interlocuteur(s)</dt><dd>{r.contacts.join(", ") || "—"}</dd></div>
+                        <div><dt className="text-xs text-muted-foreground">Début · fin prévue</dt><dd>{formatDate(r.start)} → {formatDate(r.end)}</dd></div>
+                        <div><dt className="text-xs text-muted-foreground">Commentaire</dt><dd className="break-words">{r.comment || "—"}</dd></div>
+                      </dl>
+                      {r.checks.length > 1 && (
+                        <ul className="mb-4 space-y-0.5 text-xs text-destructive">{r.checks.map((c) => <li key={c}>⚠ {c}</li>)}</ul>
+                      )}
                       <RowDetail row={r} />
                       <p className="mt-4 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                         <Button variant="outline" size="sm" asChild><Link to={r.url}>Ouvrir la fiche</Link></Button>
@@ -228,6 +266,7 @@ function BoardTable({ rows }: { rows: TrackingRow[] }) {
                         {r.updated_at && <span>Mis à jour le {formatDateTime(r.updated_at)}</span>}
                         <span>
                           Temps saisi : {formatHours(r.logged_hours)}
+                          {r.period_hours != null && <> · {formatHours(r.period_hours)} sur la période</>}
                           {r.last_logged_at && <> · dernière saisie le {formatDateTime(r.last_logged_at)}</>}
                         </span>
                       </p>
@@ -256,7 +295,8 @@ export function PilotagePage() {
   }, [search, debounced]);
   const board = useTrackingBoard(filters);
 
-  const set = (patch: Partial<Record<FilterKey, string>>) => {
+  const view: ViewKey = VIEWS.some(([key]) => key === search.get("vue")) ? (search.get("vue") as ViewKey) : "portefeuille";
+  const set = (patch: Partial<Record<FilterKey | "vue", string>>) => {
     setPage(1);
     setSearch((prev) => {
       const next = new URLSearchParams(prev);
@@ -269,13 +309,20 @@ export function PilotagePage() {
     const on = Object.entries(patch).every(([k, v]) => filters[k as FilterKey] === v);
     set(on ? Object.fromEntries(Object.keys(patch).map((k) => [k, ""])) : patch);
   };
-  const reset = () => { setQ(""); setPage(1); setSearch(new URLSearchParams(), { replace: true }); };
+  const reset = () => {
+    setQ(""); setPage(1);
+    setSearch(view === "portefeuille" ? new URLSearchParams() : new URLSearchParams({ vue: view }), { replace: true });
+  };
   const active = Object.keys(filters).length > 0;
 
   if (board.isPending) return <PageSkeleton />;
   if (board.isError) return <ErrorState message={board.error.message} onRetry={() => void board.refetch()} />;
   const data = board.data;
-  const { kpis: k, charts, options } = data;
+  const { kpis: k, charts, options, time } = data;
+  const share = k.items_total ? Math.round((k.items_done / k.items_total) * 100) : 0;
+  const counts: Record<ViewKey, number> = {
+    portefeuille: data.rows.length, actions: k.actions_open, alertes: k.alerts_open, synthese: data.attention.length, temps: time.people.length,
+  };
   const pages = Math.max(1, Math.ceil(data.rows.length / PAGE_SIZE));
   const current = Math.min(page, pages);
   const visible = data.rows.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
@@ -294,42 +341,44 @@ export function PilotagePage() {
         </>}
       />
 
-      <section aria-label="Indicateurs clés" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-        <Kpi label="Projets actifs" value={k.projects_active} hint={`${k.projects_total} projet(s) au total`}
-          active={is({ section: "projects", status: "en_cours" })} onClick={() => toggle({ section: "projects", status: "en_cours" })} />
-        <Kpi label="Réalisés" value={k.projects_done} tone="success"
-          active={is({ section: "projects", status: "realise" })} onClick={() => toggle({ section: "projects", status: "realise" })} />
-        <Kpi label="Suspendus" value={k.projects_suspended} tone={k.projects_suspended ? "warning" : undefined}
-          active={is({ section: "projects", status: "suspendu" })} onClick={() => toggle({ section: "projects", status: "suspendu" })} />
-        <Kpi label="En retard" value={k.projects_late} tone={k.projects_late ? "danger" : undefined}
-          active={is({ section: "projects", late: "1" })} onClick={() => toggle({ section: "projects", late: "1" })} />
-        <Kpi label="Échéances proches" value={k.due_soon} hint="Sous 7 jours" tone={k.due_soon ? "warning" : undefined} />
-        <Kpi label="Avancement moyen" value={`${k.progress_avg} %`} hint="Projets non annulés" />
-        <Kpi label="Projets bloqués" value={k.projects_blocked} tone={k.projects_blocked ? "danger" : undefined}
-          active={is({ section: "projects", alert: "BLOCKER" })} onClick={() => toggle({ section: "projects", alert: "BLOCKER" })} />
-        <Kpi label="Décisions en attente" value={k.pending_decisions} tone={k.pending_decisions ? "warning" : undefined}
-          active={is({ alert: "DECISION" })} onClick={() => toggle({ alert: "DECISION" })} />
-        <Kpi label="Tâches ouvertes" value={k.tasks_open} hint={`${k.activities_total} activité(s) suivie(s)`} />
-        <Kpi label="Tâches en retard" value={k.tasks_late} tone={k.tasks_late ? "danger" : undefined} />
+      <section aria-label="Indicateurs clés" className="space-y-3">
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          <Kpi label="Projets & tâches" value={k.items_total} hint={`${k.projects_total} projet(s) · ${k.activities_total} tâche(s)`} />
+          <Kpi label="En cours" value={k.items_active} hint={`dont ${k.items_active_zero} à 0 %`}
+            active={is({ status: "en_cours" })} onClick={() => toggle({ status: "en_cours" })} />
+          <Kpi label="Réalisés" value={k.items_done} tone="success" hint={`${share} % du portefeuille`}
+            active={is({ status: "realise" })} onClick={() => toggle({ status: "realise" })} />
+          <Kpi label="Avancement moyen" value={`${k.items_progress_avg} %`} hint="Éléments en cours" />
+          <Kpi label="En retard" value={k.health_late} tone={k.health_late ? "danger" : undefined} hint="Santé : action ou fin dépassée"
+            active={is({ health: "late" })} onClick={() => toggle({ health: "late" })} />
+          <Kpi label="Bloqués / en attente" value={k.health_blocked} tone={k.health_blocked ? "warning" : undefined}
+            hint={`${k.items_suspended} suspendu(s)`} active={is({ health: "blocked" })} onClick={() => toggle({ health: "blocked" })} />
+        </div>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          <Kpi label="Actions menées" value={k.actions_done} hint="Réalisées à date" />
+          <Kpi label="Actions à mener" value={k.actions_open} hint={`${k.actions_unplanned} sans échéance`}
+            onClick={() => set({ vue: "actions" })} />
+          <Kpi label="Actions en retard" value={k.actions_late} tone={k.actions_late ? "danger" : undefined} hint="Échéance dépassée"
+            onClick={() => set({ vue: "actions" })} />
+          <Kpi label="Échéances ≤ 7 jours" value={k.actions_soon} tone={k.actions_soon ? "warning" : undefined} hint="À surveiller" />
+          <Kpi label="Alertes ouvertes" value={k.alerts_open} tone={k.alerts_open ? "warning" : undefined} hint={`${k.alerts_resolved} levée(s)`}
+            onClick={() => set({ vue: "alertes" })} />
+          <Kpi label="Heures saisies" value={formatHours(time.hours_total)} hint={`dont ${formatHours(time.hours_outside)} hors suivi`}
+            onClick={() => set({ vue: "temps" })} />
+        </div>
       </section>
 
       <Brief filters={filters} />
 
-      <section aria-label="Répartitions" className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <BarList title="Projets par entreprise" items={charts.by_company} />
-        <BarList title="Projets par statut" items={charts.by_status.map((s) => ({ ...s, color: STATUS_BAR[s.key ?? ""] }))} />
-        <BarList title="Avancement des projets" items={charts.progress} />
-        <BarList title="Échéances à venir" items={charts.deadlines.map((d) => ({ ...d, color: d.label === "En retard" ? "bg-destructive" : undefined }))} />
-        <Workload items={charts.workload} />
-        <BarList title="Alertes par criticité" items={charts.alerts.map((a) => ({ ...a, color: SEVERITY_BAR[a.key ?? ""] }))} />
-      </section>
-
-      <ActionBar title="Rapports" description="Générés depuis DevFlow sur votre périmètre, avec les filtres actifs.">
+      <ActionBar title="Rapports" description="Générés depuis DevFlow sur votre périmètre, avec les filtres actifs. Le classeur Excel reprend les onglets du suivi de l'équipe.">
         {REPORTS.map(([variant, label]) => (
           <DownloadButton key={variant} size="sm" href={trackingExportUrl(filters, "pdf", variant)} filename={`Suivi_Pole_Developpement_${variant}.pdf`}>
             <FileDown aria-hidden="true" />{label}
           </DownloadButton>
         ))}
+        <DownloadButton size="sm" href={trackingExportUrl(filters, "xlsx", undefined, "direction")} filename="Suivi_Pole_Developpement_Direction.xlsx">
+          <FileSpreadsheet aria-hidden="true" />Feuille Direction (Excel)
+        </DownloadButton>
       </ActionBar>
 
       <section aria-label="Filtres" className="space-y-3">
@@ -360,6 +409,10 @@ export function PilotagePage() {
           <Select aria-label="Statut" value={filters.status ?? ""} onChange={(e) => set({ status: e.target.value })}>
             <option value="">Statut : tous</option>
             {options.statuses.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+          </Select>
+          <Select aria-label="Santé" value={filters.health ?? ""} onChange={(e) => set({ health: e.target.value })}>
+            <option value="">Santé : toutes</option>
+            {(options.health ?? []).map((h) => <option key={h.value} value={h.value}>{h.label}</option>)}
           </Select>
           <Select aria-label="Retard" value={filters.late ?? ""} onChange={(e) => set({ late: e.target.value })}>
             <option value="">Retard : indifférent</option>
@@ -394,18 +447,51 @@ export function PilotagePage() {
         )}
       </section>
 
-      {data.rows.length === 0 ? (
-        <EmptyState
-          title={active ? "Aucune ligne ne correspond aux filtres" : "Aucun projet suivi pour l'instant"}
-          description={active ? "Élargissez la recherche ou réinitialisez les filtres." : "Créez un projet ou importez le classeur de suivi existant."}
-          action={!active && data.can_import ? <Button asChild><Link to="/imports/tracking"><FileUp />Importer le suivi</Link></Button> : undefined}
-        />
-      ) : (
-        <>
-          <BoardTable rows={visible} />
-          <Pagination page={current} count={data.rows.length} pageSize={PAGE_SIZE} onPage={setPage} />
-        </>
-      )}
+      <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
+        <div role="tablist" aria-label="Vues du suivi" className="flex w-max min-w-full gap-1.5 rounded-2xl border bg-card p-1.5 sm:w-auto sm:flex-wrap">
+          {VIEWS.map(([key, label]) => {
+            const selected = key === view;
+            return (
+              <button key={key} type="button" role="tab" id={`suivi-tab-${key}`} aria-selected={selected} aria-controls="suivi-panel"
+                onClick={() => set({ vue: key === "portefeuille" ? "" : key })}
+                className={cn("inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors",
+                  selected ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-hover hover:text-foreground")}>
+                {label}
+                <span className={cn("rounded-full px-1.5 py-0.5 text-[10px] tabular-nums", selected ? "bg-primary-foreground/20" : "bg-muted")}>{counts[key]}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div id="suivi-panel" role="tabpanel" aria-labelledby={`suivi-tab-${view}`}>
+        {view === "temps" ? <TimeView time={time} /> : data.rows.length === 0 ? (
+          <EmptyState
+            title={active ? "Aucune ligne ne correspond aux filtres" : "Aucun projet suivi pour l'instant"}
+            description={active ? "Élargissez la recherche ou réinitialisez les filtres." : "Créez un projet ou importez le classeur de suivi existant."}
+            action={!active && data.can_import ? <Button asChild><Link to="/imports/tracking"><FileUp />Importer le suivi</Link></Button> : undefined}
+          />
+        ) : view === "actions" ? <ActionsView rows={data.rows} />
+          : view === "alertes" ? <AlertsView rows={data.rows} canResolve={data.can_resolve} />
+          : view === "synthese" ? (
+            <div className="space-y-4">
+              <SynthesisView data={data} onHealth={(key) => set({ health: filters.health === key ? "" : key, vue: "" })} />
+              <section aria-label="Répartitions" className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                <BarList title="Projets par entreprise" items={charts.by_company} />
+                <BarList title="Projets par statut" items={charts.by_status.map((s) => ({ ...s, color: STATUS_BAR[s.key ?? ""] }))} />
+                <BarList title="Avancement des projets" items={charts.progress} />
+                <BarList title="Échéances à venir" items={charts.deadlines.map((d) => ({ ...d, color: d.label === "En retard" ? "bg-destructive" : undefined }))} />
+                <Workload items={charts.workload} />
+                <BarList title="Alertes par criticité" items={charts.alerts.map((a) => ({ ...a, color: SEVERITY_BAR[a.key ?? ""] }))} />
+              </section>
+            </div>
+          ) : (
+            <>
+              <BoardTable rows={visible} />
+              <Pagination page={current} count={data.rows.length} pageSize={PAGE_SIZE} onPage={setPage} />
+            </>
+          )}
+      </div>
     </div>
   );
 }
