@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Suivre votre demande — Support</title>
+<style nonce="{{ nonce }}">
+{% include "support/_styles.css" %}</style>
+</head>
+<body>
+<main>
+  <div class="card result">
+    <p class="eyebrow">Support</p>
+    <h1>Suivre votre demande</h1>
+    {% if not result %}
+    <p class="lead">Indiquez la référence et le code reçus dans l'accusé de réception.</p>
+    <form method="post">{% csrf_token %}
+      <div class="row">
+        <div><label for="reference">Référence</label><input id="reference" name="reference" value="{{ reference }}" placeholder="TCK-00012" maxlength="20" required autocomplete="off"></div>
+        <div><label for="code">Code de suivi</label><input id="code" name="code" maxlength="128" required autocomplete="off" spellcheck="false"></div>
+      </div>
+      <div class="actions"><button class="btn" type="submit">Consulter</button></div>
+    </form>
+    {% if error %}<div class="alert error" role="alert">{{ error }}</div>{% endif %}
+    {% else %}
+    <a href="{% url 'support_email_tracking' %}">Consulter une autre demande</a>
+    <h2>{{ result.reference }} · {{ result.title }}</h2>
+    <span class="status">{{ result.status_label }}</span>
+    {% if sent %}<div class="alert ok" role="status">Votre réponse a été envoyée au support.</div>{% endif %}
+    {% if error %}<div class="alert error" role="alert">{{ error }}</div>{% endif %}
+    <form id="download" method="post">{% csrf_token %}
+      <input type="hidden" name="action" value="download">
+      <input type="hidden" name="reference" value="{{ result.reference }}">
+      <input type="hidden" name="code" value="{{ code }}">
+    </form>
+    {% if result.files %}
+    <h3>Pièces jointes de la demande</h3>
+    {% include "support/_tracking_files.html" with files=result.files %}
+    {% endif %}
+    <h3>Échanges</h3>
+    {% if result.messages %}
+    <ul class="thread">{% for message in result.messages %}
+      <li><small>{{ message.from }} · {{ message.created_at|date:"d/m/Y à H:i" }}</small>{{ message.body }}{% include "support/_tracking_files.html" with files=message.files %}</li>{% endfor %}
+    </ul>
+    {% else %}<p class="hint">Aucun échange pour le moment.</p>{% endif %}
+    {% if result.can_reply %}
+    <form method="post" enctype="multipart/form-data">{% csrf_token %}
+      <input type="hidden" name="action" value="reply">
+      <input type="hidden" name="reference" value="{{ result.reference }}">
+      <input type="hidden" name="code" value="{{ code }}">
+      <label for="body">Votre réponse</label>
+      <textarea id="body" name="body" maxlength="10000" required>{{ draft }}</textarea>
+      <label for="attachments">Pièces jointes <span class="hint">({{ max_files }} max., {{ result.max_attachment_mb }} Mo chacune : images, PDF, texte, Office)</span></label>
+      <input id="attachments" name="attachments" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,.docx,.xlsx,.pptx">
+      {% if draft %}<p class="hint">Votre texte est conservé ; choisissez à nouveau les fichiers.</p>{% endif %}
+      <div class="actions"><button class="btn" type="submit">Envoyer ma réponse</button></div>
+    </form>
+    {% else %}<p class="hint">Cette demande est clôturée. Pour une nouvelle demande, écrivez au support.</p>{% endif %}
+    <h3>Historique</h3>
+    <ul class="thread">{% for event in result.events %}
+      <li><small>{{ event.created_at|date:"d/m/Y à H:i" }}</small>{{ event.label }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+  <footer>Page privée : référence et code sont demandés à chaque visite</footer>
+</main>
+</body>
+</html>

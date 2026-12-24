@@ -148,7 +148,7 @@ test("6 · widget par balise script et formulaire existant connecté par le SDK"
   await page.context().close();
 });
 
-test("7-12 · affectation, priorité, statut, commentaire et pièce jointe, tâche, résolution, clôture", async ({ page }) => {
+test("7-12 · affectation, priorité, statut, commentaire et pièce jointe, tâche, résolution, clôture", async ({ page, browser }) => {
   await login(page, "pm");
   await page.goto(portal.path);
   await assignTo(page, "Ana E2E");
@@ -160,6 +160,26 @@ test("7-12 · affectation, priorité, statut, commentaire et pièce jointe, tâc
   await page.locator('input[type="file"]').last().setInputFiles({ name: "journal.txt", mimeType: "text/plain", buffer: Buffer.from("trace paiement") });
   await reply(page, "Nous reproduisons le problème.");
   await expect(page.getByText("journal.txt").first()).toBeVisible();
+
+  const visitor = await (await browser.newContext()).newPage();  // le déclarant télécharge le fichier et répond
+  await visitor.goto(cfg.hosted);
+  await visitor.getByRole("tab", { name: "Suivre un signalement" }).click();
+  await visitor.locator("#t-reference").fill(portal.reference);
+  await visitor.locator("#t-code").fill(portal.code);
+  await visitor.getByRole("button", { name: "Consulter" }).click();
+  const download = visitor.waitForEvent("download");
+  await visitor.getByRole("button", { name: /Télécharger journal\.txt/ }).click();
+  expect((await download).suggestedFilename()).toBe("journal.txt");
+  await visitor.locator("#reply-body").fill("Cela arrive aussi sur mobile.");
+  await visitor.locator("#reply-files").setInputFiles({ name: "mobile.png", mimeType: "image/png", buffer: PNG });
+  await visitor.getByRole("button", { name: "Envoyer ma réponse" }).click();
+  await expect(visitor.locator("#reply-ok")).toContainText("Votre réponse a été envoyée");
+  await expect(visitor.locator("#tr-thread")).toContainText("Télécharger mobile.png");
+  await shot(visitor, "05b-reponse-declarant");
+  await visitor.context().close();
+  await page.reload();
+  await expect(page.getByText("Cela arrive aussi sur mobile.")).toBeVisible();
+
   await page.getByRole("button", { name: /Créer une tâche/ }).click();
   const pick = page.getByRole("dialog");  // application créée sans projet : l'agent choisit le projet
   await pick.locator("#task-project").selectOption({ label: "Portail E2E" });
@@ -202,6 +222,7 @@ test("13 · notifications, SLA, suivi par le déclarant et accès refusé", asyn
   await visitor.getByRole("button", { name: "Consulter" }).click();
   await expect(visitor.locator("#track-result")).toContainText("Clôturé");
   await expect(visitor.locator("#track-result")).toContainText("Nous reproduisons le problème.");
+  await expect(visitor.locator("#track-reply")).toBeHidden();  // ticket clôturé : plus de réponse
   await shot(visitor, "07-suivi-declarant");
   await visitor.context().close();
 

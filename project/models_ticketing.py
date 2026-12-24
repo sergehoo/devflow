@@ -105,13 +105,20 @@ class TicketSLAPolicy(TimeStampedModel):
 
 
 class TicketRoutingRule(TimeStampedModel):
-    """Application + catégorie + gravité → équipe (premier match par position)."""
+    """
+    Règle d'affectation (premier match par position). Conditions cumulatives,
+    toutes facultatives : application, catégorie, gravité, mots-clés (au moins un
+    dans l'objet ou le message), expéditeur (adresse ou domaine).
+    """
 
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="ticket_routing_rules")
     name = models.CharField(max_length=120)
     application = models.ForeignKey(ExternalApplication, on_delete=models.CASCADE, null=True, blank=True, related_name="routing_rules")
     category = models.CharField(max_length=20, blank=True)
     severity = models.CharField(max_length=10, blank=True)
+    keywords = models.JSONField(default=list, blank=True,
+                                help_text="Mots ou expressions (au moins un) ; « factur* » accepte toutes les terminaisons.")
+    senders = models.JSONField(default=list, blank=True, help_text="Adresses ou domaines du déclarant (au moins un).")
     team = models.ForeignKey(Team, on_delete=models.CASCADE, related_name="ticket_routing_rules")
     auto_assign = models.BooleanField(default=False, help_text="Affecter à l'agent disponible le moins chargé de l'équipe.")
     priority_override = models.CharField(max_length=2, blank=True)
@@ -164,6 +171,14 @@ class Ticket(TimeStampedModel):
         WIDGET = "WIDGET", "Widget"
         PORTAL = "PORTAL", "Formulaire public"
 
+    class Routing(models.TextChoices):  # comment l'équipe a été choisie
+        RULE = "RULE", "Règle"
+        AI = "AI", "Classement IA"
+        KEYWORDS = "KEYWORDS", "Mots du message"
+        TRIAGE = "TRIAGE", "À trier"
+        DEFAULT = "DEFAULT", "Équipe par défaut"
+        MANUAL = "MANUAL", "Manuelle"
+
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="tickets")
     application = models.ForeignKey(ExternalApplication, on_delete=models.PROTECT, related_name="tickets")
     number = models.PositiveIntegerField()
@@ -212,6 +227,14 @@ class Ticket(TimeStampedModel):
                                    related_name="created_tickets", help_text="Auteur d'une création manuelle.")
     mailbox = models.ForeignKey("TicketMailbox", on_delete=models.SET_NULL, null=True, blank=True, related_name="tickets",
                                 help_text="Boîte de support utilisée pour les échanges par e-mail.")
+    reporter_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                      related_name="reported_tickets",
+                                      help_text="Compte DevFlow du déclarant, reconnu par son adresse e-mail.")
+    # Affectation : usage interne (jamais montré au déclarant, cf. ``ticket_detail``).
+    last_reminder_at = models.DateTimeField(null=True, blank=True, editable=False, help_text="Dernière relance pour inactivité.")
+    routing_method = models.CharField(max_length=10, choices=Routing.choices, blank=True)
+    routing_reason = models.CharField(max_length=300, blank=True)
+    routing_confidence = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Confiance du classement IA (%).")
     public_token_hash = models.CharField(max_length=64, blank=True, editable=False,
                                          help_text="Empreinte SHA-256 du code de suivi remis au déclarant (formulaires publics).")
 
@@ -232,6 +255,7 @@ class Ticket(TimeStampedModel):
             models.Index(fields=["workspace", "assignee", "status"]),
             models.Index(fields=["status", "resolution_due"]),
             models.Index(fields=["application", "reporter_external_id"]),
+            models.Index(fields=["workspace", "routing_method"], name="ticket_ws_routing_idx"),
         ]
 
     def __str__(self):
@@ -349,6 +373,10 @@ class TicketMailbox(TimeStampedModel):
         SSL = "SSL", "SSL/TLS implicite"
         STARTTLS = "STARTTLS", "STARTTLS"
 
+    class Auth(models.TextChoices):
+        PASSWORD = "PASSWORD", "Identifiant et mot de passe"
+        OAUTH2 = "OAUTH2", "Microsoft 365 (OAuth2)"
+
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="ticket_mailboxes")
     application = models.ForeignKey(ExternalApplication, on_delete=models.PROTECT, related_name="mailboxes")
     project = models.ForeignKey(Project, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
@@ -357,6 +385,11 @@ class TicketMailbox(TimeStampedModel):
     from_name = models.CharField(max_length=120, blank=True, help_text="Nom d'expéditeur des réponses.")
     is_active = models.BooleanField(default=True)
     inbound = models.CharField(max_length=10, choices=Inbound.choices, default=Inbound.IMAP)
+    # Connexion IMAP / SMTP : mot de passe, ou application Microsoft Entra (Exchange Online refuse les mots de passe)
+    auth_method = models.CharField(max_length=10, choices=Auth.choices, default=Auth.PASSWORD)
+    oauth_tenant = models.CharField(max_length=100, blank=True, help_text="ID de l'annuaire (locataire) Microsoft Entra.")
+    oauth_client_id = models.CharField(max_length=100, blank=True, help_text="ID de l'application (client).")
+    oauth_client_secret_encrypted = models.TextField(blank=True, editable=False)
     # IMAP
     imap_host = models.CharField(max_length=255, blank=True)
     imap_port = models.PositiveIntegerField(default=993)
@@ -375,10 +408,18 @@ class TicketMailbox(TimeStampedModel):
     webhook_secret_encrypted = models.TextField(blank=True, editable=False)
     # Règles de réception
     auto_acknowledge = models.BooleanField(default=True, help_text="Accusé de réception avec la référence du ticket.")
+    notify_status = models.BooleanField(default=True, help_text="E-mail au déclarant : prise en charge, reprise, résolution, annulation.")
     default_category = models.CharField(max_length=10, default="QUESTION")
     allowed_domains = models.JSONField(default=list, blank=True, help_text="Domaines autorisés à créer des tickets (vide = tous).")
     blocked_senders = models.JSONField(default=list, blank=True, help_text="Adresses ou domaines refusés.")
     max_attachment_mb = models.PositiveSmallIntegerField(default=10)
+    import_since = models.DateTimeField(null=True, blank=True,
+                                        help_text="Messages plus anciens laissés dans la boîte sans ticket (vide = tout l'historique).")
+    # Affectation selon le contenu (les règles passent toujours en premier)
+    triage_team = models.ForeignKey(Team, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+                                    help_text="File de tri : demandes dont l'équipe n'est pas certaine.")
+    ai_routing = models.BooleanField(default=False, help_text="Classement par IA : le contenu masqué est envoyé au fournisseur IA configuré.")
+    ai_min_confidence = models.PositiveSmallIntegerField(default=70, help_text="En dessous de ce seuil (%), le ticket va en file de tri.")
     # Supervision
     last_uid = models.PositiveBigIntegerField(default=0)
     uid_validity = models.PositiveBigIntegerField(default=0)
@@ -425,6 +466,7 @@ class TicketEmailMessage(TimeStampedModel):
         REPLY = "REPLY", "Réponse"
         ACK = "ACK", "Accusé de réception"
         AGENT_REPLY = "AGENT_REPLY", "Réponse de l'équipe"
+        STATUS = "STATUS", "Suivi du statut"
         UNKNOWN = "UNKNOWN", "Non reconnu"
 
     mailbox = models.ForeignKey(TicketMailbox, on_delete=models.CASCADE, related_name="messages")

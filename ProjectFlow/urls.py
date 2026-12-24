@@ -1,4 +1,4 @@
-from project.api.views_ticketing_public import support_public_form
+from project.api.views_ticketing_public import support_email_tracking, support_public_form
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
@@ -95,6 +95,8 @@ urlpatterns = [
     path('accounts/', include('allauth.urls')),
     # Formulaire public de signalement (ticketing, sans connexion) : /support/app/<slug>/
     path("support/app/<slug:slug>/", support_public_form, name="support_public_form"),
+    # Suivi public d'une demande reçue par e-mail (référence + code de l'accusé de réception)
+    path("support/suivi/", support_email_tracking, name="support_email_tracking"),
     # path("", HomeView.as_view(), name="home"),
     path("", root_entry, name="dashboard"),  # React (/app/) ou tableau de bord historique
     path("dashboard/classic/", DashboardView.as_view(), name="dashboard_classic"),

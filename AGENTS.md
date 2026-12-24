@@ -268,10 +268,27 @@ Procédure de mise en production : `DEPLOIEMENT_TICKETING.md`.
   (`TICKETING_ENCRYPTION_KEYS_OLD`) restent acceptées en lecture ; un secret
   illisible lève `SecretError` — à traiter comme un refus propre (401, tentative
   comptée), jamais comme une erreur 500 ni une boucle de reprises.
-- **Fil public** : un déclarant sans droit ticket (`created_by` seul) ne reçoit
-  que les commentaires, pièces jointes et événements publics
-  (`svc.can_see_internal`). Tout nouveau champ exposé par `ticket_detail` doit
+- **Fil public** : un déclarant sans droit ticket (`created_by` ou
+  `reporter_user`, cf. `svc.is_reporter`) ne reçoit que les commentaires, pièces
+  jointes et événements publics (`svc.can_see_internal`), jamais la raison de
+  l'affectation (`routing`). Tout nouveau champ exposé par `ticket_detail` doit
   respecter ce filtre.
+- **Affectation des e-mails** (`project/services/ticketing_routing.py`) : règles,
+  puis IA si la boîte l'autorise (`ai_routing`), puis mots communs, sinon file de
+  tri. Le contenu d'un e-mail n'est **pas fiable** : jamais dans le message
+  système, toujours passé par `redact`, et la réponse du modèle est réduite aux
+  équipes candidates du workspace. Appel IA hors transaction
+  (`NeedsClassification`), P1 jamais déduit automatiquement.
+- **E-mails au déclarant** : uniquement par `queue_agent_reply` et
+  `queue_status_update` (textes prédéfinis, un message par étape). Jamais pour un
+  événement interne ni en retour d'un e-mail reçu.
+- **Suivi public** (`/support/suivi/`, `public/apps/<clé>/track|reply|download/`) :
+  toujours par `tp.tracking_ticket` (référence **et** code, seule l'empreinte est
+  stockée) puis `tp.tracking_details`. Lien et code envoyés seulement si `SITE_URL`
+  est définie. Ne pas y remettre `Referrer-Policy: no-referrer` : le navigateur
+  enverrait `Origin: null`, refusé par la protection CSRF.
+- **Pièces jointes publiques** : toujours via `svc.public_attachments` (jamais
+  plus visibles que leur commentaire).
 - **E-mails bruts** (`ticket-mail/…`) : réservés aux administrateurs support
   (`svc.can_read_mail_path`).
 - **Cache** : Redis partagé dès que `REDIS_URL` ou `CACHE_URL` est défini

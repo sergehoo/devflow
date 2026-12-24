@@ -13,25 +13,29 @@ Sécurité (aucun secret dans le navigateur) :
   autorisés (contrôle serveur de l'en-tête ``Origin`` — CORS seul ne protège pas) ;
 * **anti-abus** : champ piège, débits par IP et par application, quota journalier
   existant, doublons (même déclarant + même objet sous 30 min → référence existante) ;
-* **suivi** : référence + code de suivi remis une seule fois (empreinte SHA-256
-  stockée) ; seul le fil PUBLIC est consultable, tentatives limitées par IP.
+* **suivi** (formulaires et demandes reçues par e-mail) : référence + code remis une
+  seule fois (empreinte SHA-256 stockée) ; seul le fil PUBLIC est consultable et le
+  déclarant peut y répondre ; codes erronés limités par IP.
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import logging
 import re
 import secrets
 import uuid
+from collections import defaultdict
 from datetime import timedelta
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import strip_tags
 
@@ -49,7 +53,10 @@ TOKEN_MIN_AGE, TOKEN_MAX_AGE = 3, 2 * 3600
 MAX_FILES = 3
 IP_WINDOW, IP_MAX = 600, 5            # soumissions par IP et par application / 10 min
 IP_DAY_MAX = 30                       # soumissions par IP, toutes applications / 24 h
-TRACK_WINDOW, TRACK_MAX = 600, 10     # tentatives de suivi par IP / 10 min
+TRACK_WINDOW = 600
+TRACK_FAILURES, TRACK_IP_FAILURES = 10, 50  # codes erronés par IP / 10 min : sur une référence, au total
+TRACK_TICKET_MAX = 120                # consultations valides (et téléchargements) par ticket / 10 min
+REPLY_MAX = 10                        # réponses par ticket / 10 min
 DUPLICATE_WINDOW = timedelta(minutes=30)
 
 
@@ -228,28 +235,128 @@ def submit(app: dm.ExternalApplication, mode: str, data, files=(), *, ip: str, o
     }
     ticket = svc._create(app, values, files=files, source=SOURCE[mode], origin="PUBLIC",
                          actor_label=values["reporter_name"] or MODE_LABELS[mode], attach_external=values["reporter_name"] or "Déclarant")
-    code = secrets.token_urlsafe(9)
-    T.objects.filter(pk=ticket.pk).update(public_token_hash=hashlib.sha256(code.encode()).hexdigest())
+    code = issue_tracking_code(ticket)
     logger.info("public intake: ticket %s created via %s for app %s", ticket.reference, mode, app.pk)
     return {"reference": ticket.reference, "status": ticket.get_status_display(), "created": True, "tracking_code": code}
 
 
 # ─── Suivi par le déclarant ─────────────────────────────────────────────────
 
-def track(app: dm.ExternalApplication, reference: str, code: str, *, ip: str) -> dict:
-    if _hit(f"ticketing:public:track:{_ip_hash(ip)}", TRACK_WINDOW) > TRACK_MAX:
+def issue_tracking_code(ticket, size: int = 9) -> str:
+    """Nouveau code de suivi : remis une seule fois, seule son empreinte est conservée."""
+    code = secrets.token_urlsafe(size)
+    ticket.public_token_hash = hashlib.sha256(code.encode()).hexdigest()
+    T.objects.filter(pk=ticket.pk).update(public_token_hash=ticket.public_token_hash)
+    return code
+
+
+def tracking_url() -> str:
+    """Page de suivi des demandes reçues par e-mail ; vide sans ``SITE_URL`` (aucune adresse publique devinée)."""
+    base = (getattr(settings, "SITE_URL", "") or "").strip().rstrip("/")
+    return f"{base}{reverse('support_email_tracking')}" if base.startswith(("https://", "http://")) else ""
+
+
+def tracking_ticket(reference: str, code: str, *, ip: str, app=None, action: str = "track"):
+    """
+    Ticket désigné par ``reference`` ET ``code`` : le code n'ouvre que ce ticket, même si un autre
+    workspace possède la même référence. ``app`` absent : demandes reçues par e-mail.
+
+    Seuls les ÉCHECS sont comptés par IP (tout un bureau partage souvent la même) ; les
+    consultations valides ont un plafond large, par ticket.
+    """
+    reference, code = (reference or "").strip().upper(), (code or "").strip()
+    scope = hashlib.sha256(reference.encode()).hexdigest()[:16]
+    failures = ((f"ticketing:public:trackfail:{_ip_hash(ip)}:{scope}", TRACK_FAILURES), (f"ticketing:public:trackfail:{_ip_hash(ip)}", TRACK_IP_FAILURES))
+    if any((cache.get(key) or 0) >= limit for key, limit in failures):
         raise PublicIntakeError("Trop de tentatives : réessayez dans quelques minutes.", 429)
-    ticket = T.objects.filter(application=app, reference=(reference or "").strip().upper()[:20]).first()
-    expected = ticket.public_token_hash if ticket else ""
-    given = hashlib.sha256((code or "").strip().encode()).hexdigest()
-    if not ticket or not expected or not hmac.compare_digest(expected, given):
+    ticket = None
+    if reference and code and len(reference) <= 20 and len(code) <= 128 and "\x00" not in reference:
+        tickets = T.objects.filter(reference=reference, public_token_hash=hashlib.sha256(code.encode()).hexdigest(),
+                                   application__status=dm.ExternalApplication.Status.ACTIVE)
+        tickets = tickets.filter(source=T.Source.EMAIL, mailbox__is_active=True) if app is None else \
+            tickets.filter(application=app, source__in=SOURCE.values())
+        ticket = tickets.select_related("application", "workspace", "team", "mailbox").first()
+    if ticket is None:
+        for key, _limit in failures:
+            _hit(key, TRACK_WINDOW)
         raise PublicIntakeError("Référence ou code de suivi incorrect.", 404)
-    comments = ticket.comments.filter(visibility="PUBLIC").order_by("created_at")
+    if _hit(f"ticketing:public:view:{action}:{ticket.pk}", TRACK_WINDOW) > TRACK_TICKET_MAX:
+        raise PublicIntakeError("Trop de consultations de ce ticket : réessayez dans quelques minutes.", 429)
+    return ticket
+
+
+def reply_limit_mb(ticket) -> int:
+    limits = [ticket.application.max_attachment_mb, int(getattr(settings, "TICKET_MAX_ATTACHMENT_MB", 20))]
+    return min(limits + ([ticket.mailbox.max_attachment_mb] if ticket.mailbox_id else []))
+
+
+def tracking_attachment(ticket, attachment_id: int) -> dm.TicketAttachment:
+    attachment = svc.public_attachments(ticket).filter(pk=attachment_id).first()
+    if attachment is None:
+        raise PublicIntakeError("Pièce jointe indisponible.", 404)
+    return attachment
+
+
+@transaction.atomic
+def add_reply(ticket, body: str, files):
+    """Réponse du déclarant depuis la page de suivi (ticket déjà autorisé par ``tracking_ticket``)."""
+    ticket = T.objects.select_for_update(of=("self",)).select_related("application", "workspace", "team", "mailbox").filter(
+        pk=ticket.pk, public_token_hash=ticket.public_token_hash).first()
+    if ticket is None:  # code renouvelé ou effacé entre-temps
+        raise PublicIntakeError("Référence ou code de suivi incorrect.", 404)
+    if not can_reply(ticket):
+        raise PublicIntakeError("Ce ticket est clôturé. Contactez le support pour une nouvelle demande.", 409)
+    files = list(files)
+    if len(files) > MAX_FILES:
+        raise PublicIntakeError(f"{MAX_FILES} fichiers maximum.", 400)
+    limit = reply_limit_mb(ticket)
+    try:
+        for upload in files:
+            svc.validate_upload(upload, limit)
+        if _hit(f"ticketing:public:reply:{ticket.pk}", TRACK_WINDOW) > REPLY_MAX:
+            raise PublicIntakeError("Trop de réponses : réessayez dans quelques minutes.", 429)
+        svc.add_comment(ticket, body=body, visibility="PUBLIC", files=files, origin="PUBLIC",
+                        external={"id": ticket.reporter_external_id or str(ticket.pk), "name": ticket.reporter_name or "Déclarant"})
+    except svc.TicketError as exc:
+        raise PublicIntakeError(str(exc), exc.status) from exc
+    return ticket
+
+
+def can_reply(ticket) -> bool:
+    return ticket.status not in (T.Status.CLOSED, T.Status.CANCELLED)
+
+
+def _author(ticket, comment) -> str:
+    """« Vous », « Support » ou nom d'une personne en copie ; jamais le nom d'un agent."""
+    if comment.author_id:
+        return "Vous" if comment.author_id in (ticket.reporter_user_id, ticket.created_by_id) else "Support"
+    if not comment.author_external_id:  # note automatique (tâche liée terminée)
+        return "Support"
+    mine = {ticket.reporter_external_id.lower(), ticket.reporter_email.lower(), str(ticket.pk)}
+    return "Vous" if comment.author_external_id.lower() in mine else comment.author_external_name or "Autre participant"
+
+
+EVENT_LABELS = {"created": "Demande enregistrée", "assigned": "Prise en charge affectée", "status_changed": "Statut modifié",
+                "attachment_added": "Pièce jointe ajoutée", "updated": "Demande mise à jour"}
+
+
+def tracking_details(ticket) -> dict:
+    """Fil PUBLIC du ticket : ni note interne, ni agent, ni motif, ni priorité."""
+    files = defaultdict(list)
+    for att in svc.public_attachments(ticket).order_by("created_at", "pk"):
+        files[att.comment_id].append({"id": att.pk, "name": att.original_name, "size": att.size})
+    events = []
+    for event in ticket.events.filter(is_public=True, action__in=EVENT_LABELS).order_by("created_at", "pk"):
+        label = EVENT_LABELS[event.action]
+        if event.action == "status_changed":
+            label += f" : {dict(T.Status.choices).get((event.new_value or {}).get('status'), 'mis à jour')}"
+        events.append({"label": label, "created_at": event.created_at})
     return {
         "reference": ticket.reference, "title": ticket.title, "status": ticket.status, "status_label": ticket.get_status_display(),
-        "created_at": ticket.created_at.isoformat(), "updated_at": ticket.updated_at.isoformat(),
-        "messages": [{"from": "Vous" if c.author_id is None else "Support", "body": c.body, "created_at": c.created_at.isoformat()}
-                     for c in comments],
+        "created_at": ticket.created_at, "updated_at": ticket.updated_at, "files": files[None], "events": events,
+        "messages": [{"from": _author(ticket, c), "body": c.body, "created_at": c.created_at, "files": files[c.pk]}
+                     for c in ticket.comments.filter(visibility="PUBLIC").order_by("created_at", "pk")],
+        "max_attachment_mb": reply_limit_mb(ticket), "can_reply": can_reply(ticket),
     }
 
 

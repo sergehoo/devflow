@@ -4,6 +4,8 @@ Points d'entrée PUBLICS du ticketing (aucune session, aucun secret) :
 * ``GET  /api/v1/public/apps/<clé>/?mode=form|widget|hosted`` → libellés + jeton de formulaire ;
 * ``POST /api/v1/public/apps/<clé>/tickets/`` → signalement (multipart) ;
 * ``POST /api/v1/public/apps/<clé>/track/`` → suivi (référence + code de suivi) ;
+* ``POST /api/v1/public/apps/<clé>/reply/`` et ``…/download/`` → réponse et pièce jointe du fil public ;
+* ``GET|POST /support/suivi/`` → suivi d'une demande reçue par e-mail (référence + code de l'accusé) ;
 * ``GET  /support/app/<slug>/`` → formulaire public hébergé (``?embed=1`` : widget).
 
 CORS : en-têtes renvoyés uniquement aux origines autorisées de l'application, et
@@ -15,14 +17,14 @@ from __future__ import annotations
 
 import secrets
 
-from django.http import Http404, JsonResponse
+from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from project import models as dm
-from project.api.views_ticketing import client_ip
+from project.api.views_ticketing import _digits, client_ip
 from project.services import ticketing_public as tp
 
 T = dm.Ticket
@@ -84,17 +86,75 @@ def public_submit(request, key):
     return _json(request, app, result, status=201 if result["created"] else 200)
 
 
+def _download(ticket, raw_id):
+    """Pièce jointe du fil public : toujours enregistrée, jamais affichée par le navigateur."""
+    if not _digits(raw_id):
+        raise tp.PublicIntakeError("Identifiant de pièce jointe invalide.")
+    attachment = tp.tracking_attachment(ticket, int(raw_id))
+    try:
+        stream = attachment.file.open("rb")
+    except OSError as exc:
+        raise tp.PublicIntakeError("Pièce jointe indisponible.", 404) from exc
+    response = FileResponse(stream, as_attachment=True, filename=attachment.original_name, content_type="application/octet-stream")
+    response["Content-Security-Policy"] = "sandbox"
+    return response
+
+
+def _private(response):
+    response["Cache-Control"] = "private, no-store"
+    response["Referrer-Policy"] = "same-origin"  # « no-referrer » → « Origin: null » : formulaire refusé par la protection CSRF
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
-def public_track(request, key):
+def public_track(request, key, action="track"):
+    """Suivi d'un signalement (``action`` : ``track``, ``reply`` ou ``download``) ; le code tient lieu d'autorisation."""
     app = tp.app_for_key(key)
-    if app is None or not any(tp.modes(app)[m] for m in tp.BROWSER_MODES):
+    if app is None or not app.is_active or not any(tp.modes(app)[m] for m in tp.BROWSER_MODES):
         return _json(request, None, {"detail": "Application inconnue."}, status=404)
+    ip = client_ip(request)
     try:
-        data = tp.track(app, request.POST.get("reference", ""), request.POST.get("code", ""), ip=client_ip(request))
+        ticket = tp.tracking_ticket(request.POST.get("reference", ""), request.POST.get("code", ""), ip=ip, app=app, action=action)
+        if action == "download":
+            return _private(_download(ticket, request.POST.get("attachment", "")))
+        if action == "reply":
+            ticket = tp.add_reply(ticket, request.POST.get("body", ""), request.FILES.getlist("attachments"))
     except tp.PublicIntakeError as exc:
         return _json(request, app, {"detail": exc.message}, status=exc.status)
-    return _json(request, app, data)
+    return _json(request, app, tp.tracking_details(ticket), status=201 if action == "reply" else 200)
+
+
+@require_http_methods(["GET", "POST"])
+def support_email_tracking(request):
+    """Suivi public d'une demande reçue par e-mail (référence + code de l'accusé de réception)."""
+    ticket, error, status, sent = None, "", 200, False
+    reference, code = request.POST.get("reference", ""), request.POST.get("code", "")
+    action = request.POST.get("action", "")
+    action = action if action in ("reply", "download") else "track"
+    if request.method == "POST":
+        ip = client_ip(request)
+        try:
+            ticket = tp.tracking_ticket(reference, code, ip=ip, action=action)
+            if action == "download":
+                return _private(_download(ticket, request.POST.get("attachment", "")))
+            if action == "reply":
+                ticket = tp.add_reply(ticket, request.POST.get("body", ""), request.FILES.getlist("attachments"))
+                sent = True
+        except tp.PublicIntakeError as exc:
+            error, status = exc.message, exc.status
+            if action == "reply" and status == 404:  # code retiré entre-temps : plus aucun accès
+                ticket = None
+    nonce = secrets.token_urlsafe(16)
+    response = render(request, "support/tracking.html", {
+        "nonce": nonce, "result": tp.tracking_details(ticket) if ticket else None, "error": error, "sent": sent,
+        "reference": reference[:20], "code": code if ticket else "", "max_files": tp.MAX_FILES,
+        "draft": request.POST.get("body", "")[:10_000] if error and action == "reply" else "",
+    }, status=status)
+    response["Content-Security-Policy"] = (
+        f"default-src 'none'; style-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    return _private(response)
 
 
 @xframe_options_exempt

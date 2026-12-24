@@ -6,36 +6,7 @@
 <meta name="robots" content="noindex">
 <title>Signaler un problème — {{ app_name }}</title>
 <style nonce="{{ nonce }}">
-  :root { --bg:#f5f0e6; --card:#fff; --ink:#1f1f1f; --muted:#6b6457; --line:#e7dfd0; --brand:#8a6a00; --accent:#ffd54a; --danger:#b42318; --ok:#1d7a3a; }
-  * { box-sizing:border-box; } html,body { margin:0; }
-  body { background:var(--bg); color:var(--ink); font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
-  body.embed { background:var(--card); }
-  main { max-width:640px; margin:0 auto; padding:24px 16px 40px; } body.embed main { padding:16px; }
-  .card { background:var(--card); border-radius:22px; padding:24px; box-shadow:0 1px 2px rgba(32,32,32,.06),0 8px 24px rgba(32,32,32,.06); }
-  body.embed .card { box-shadow:none; padding:4px; }
-  .eyebrow { font-size:11px; font-weight:700; letter-spacing:.14em; text-transform:uppercase; color:var(--brand); margin:0; }
-  h1 { font-size:24px; margin:4px 0 4px; letter-spacing:-.01em; } body.embed h1 { font-size:19px; }
-  p.lead { color:var(--muted); margin:0 0 18px; }
-  .tabs { display:flex; gap:6px; background:var(--bg); border-radius:999px; padding:4px; margin-bottom:18px; }
-  .tabs button { flex:1; border:0; background:transparent; border-radius:999px; padding:8px 12px; font:inherit; font-weight:600; color:var(--muted); cursor:pointer; }
-  .tabs button[aria-selected="true"] { background:var(--card); color:var(--ink); box-shadow:0 1px 3px rgba(0,0,0,.08); }
-  label { display:block; font-weight:600; font-size:13px; margin:12px 0 4px; } .hint { font-weight:400; color:var(--muted); }
-  input,select,textarea { width:100%; border:1px solid var(--line); border-radius:12px; padding:10px 12px; font:inherit; background:#fff; color:var(--ink); }
-  input:focus,select:focus,textarea:focus { outline:2px solid var(--accent); outline-offset:1px; border-color:#e6c13d; }
-  textarea { min-height:120px; resize:vertical; }
-  .row { display:grid; gap:0 12px; grid-template-columns:1fr 1fr; } @media (max-width:520px){ .row { grid-template-columns:1fr; } }
-  .actions { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:18px; }
-  .btn { border:0; border-radius:999px; padding:11px 20px; font:inherit; font-weight:700; cursor:pointer; background:var(--accent); color:#1f1f1f; }
-  .btn.secondary { background:var(--bg); font-weight:600; } .btn:disabled { opacity:.6; cursor:progress; }
-  .files { list-style:none; padding:0; margin:8px 0 0; font-size:13px; color:var(--muted); }
-  .files li { display:flex; justify-content:space-between; gap:8px; padding:4px 0; } .files button { border:0; background:none; color:var(--danger); cursor:pointer; font:inherit; }
-  .trap { position:absolute; left:-10000px; width:1px; height:1px; overflow:hidden; }
-  .alert { border-radius:14px; padding:12px 14px; margin-top:14px; font-size:14px; } .alert.error { background:#fdecea; color:var(--danger); }
-  .alert.ok { background:#eaf6ee; color:var(--ok); } .code { font:600 16px ui-monospace,Menlo,monospace; background:#fff; padding:2px 6px; border-radius:6px; }
-  .thread { list-style:none; padding:0; margin:12px 0 0; } .thread li { background:var(--bg); border-radius:14px; padding:10px 12px; margin-top:8px; white-space:pre-wrap; }
-  .thread small { display:block; color:var(--muted); } footer { text-align:center; color:var(--muted); font-size:12px; margin-top:16px; }
-  [hidden] { display:none !important; }
-</style>
+{% include "support/_styles.css" %}</style>
 </head>
 <body class="{% if embed %}embed{% endif %}">
 <main>
@@ -62,8 +33,8 @@
         <label for="f-title">Objet *</label><input id="f-title" name="title" required minlength="5" maxlength="200">
         <label for="f-description">Description</label>
         <textarea id="f-description" name="description" maxlength="10000" placeholder="Étapes, message d'erreur, ce que vous attendiez…"></textarea>
-        <label for="f-files">Captures et fichiers <span class="hint">({{ max_files }} max., {{ max_mb }} Mo chacun : images, PDF, texte)</span></label>
-        <input id="f-files" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain">
+        <label for="f-files">Captures et fichiers <span class="hint">({{ max_files }} max., {{ max_mb }} Mo chacun : images, PDF, texte, Office)</span></label>
+        <input id="f-files" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,.docx,.xlsx,.pptx">
         <ul class="files" id="file-list"></ul>
         <div class="trap" aria-hidden="true"><label for="f-website">Site web</label><input id="f-website" name="website" tabindex="-1" autocomplete="off"></div>
         <div class="actions">
@@ -78,13 +49,29 @@
     <section id="panel-track" role="tabpanel" aria-labelledby="tab-track" hidden>
       <form id="track" novalidate>
         <div class="row">
-          <div><label for="t-reference">Référence</label><input id="t-reference" name="reference" placeholder="TCK-00012" required></div>
-          <div><label for="t-code">Code de suivi</label><input id="t-code" name="code" required autocomplete="off"></div>
+          <div><label for="t-reference">Référence</label><input id="t-reference" name="reference" placeholder="TCK-00012" maxlength="20" required></div>
+          <div><label for="t-code">Code de suivi</label><input id="t-code" name="code" maxlength="128" required autocomplete="off" spellcheck="false"></div>
         </div>
         <div class="actions"><button class="btn" type="submit">Consulter</button></div>
         <div id="track-error" class="alert error" role="alert" hidden></div>
       </form>
-      <div id="track-result" hidden><p><strong id="tr-title"></strong> — <span id="tr-status"></span></p><ul class="thread" id="tr-thread"></ul></div>
+      <div id="track-result" class="result" hidden>
+        <button type="button" class="btn secondary" id="track-reset">Consulter un autre ticket</button>
+        <p><strong id="tr-title"></strong> — <span id="tr-status"></span></p>
+        <h3>Historique</h3><ul class="thread" id="tr-events"></ul>
+        <h3 id="tr-files-title">Pièces jointes du ticket</h3><div id="tr-files"></div>
+        <h3>Échanges</h3><ul class="thread" id="tr-thread"></ul>
+        <div id="download-error" class="alert error" role="alert" hidden></div>
+        <p id="tr-closed" class="hint" hidden>Ce ticket est clôturé. Contactez le support pour une nouvelle demande.</p>
+      </div>
+      <form id="track-reply" hidden>
+        <label for="reply-body">Votre réponse</label><textarea id="reply-body" name="body" required maxlength="10000"></textarea>
+        <label for="reply-files">Pièces jointes ({{ max_files }} maximum, {{ max_mb }} Mo chacune)</label>
+        <input id="reply-files" name="attachments" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,.docx,.xlsx,.pptx">
+        <div class="actions"><button class="btn" type="submit">Envoyer ma réponse</button></div>
+        <div id="reply-error" class="alert error" role="alert" hidden></div>
+        <div id="reply-ok" class="alert ok" role="status" hidden></div>
+      </form>
     </section>
   </div>
   <footer>Signalement transmis au support via DevFlow · seuls la langue, la taille d'écran et la page d'origine accompagnent votre message</footer>
@@ -153,22 +140,97 @@
       })
       .catch(function (err) { show($("report-error"), err.message); btn.disabled = false; btn.textContent = "Envoyer le signalement"; });
   });
+  var credentials = null;
+  function ticketData(form) {
+    var data = form ? new FormData(form) : new FormData();
+    data.set("reference", credentials.reference);
+    data.set("code", credentials.code);
+    return data;
+  }
+  function renderDownloads(container, attachments) {
+    attachments.forEach(function (file) {
+      var button = document.createElement("button");
+      button.type = "button"; button.className = "download";
+      button.textContent = "Télécharger " + file.name + " (" + Math.ceil(file.size / 1024) + " Ko)";
+      button.addEventListener("click", async function () {
+        var data = ticketData(); data.set("attachment", file.id);
+        button.disabled = true; show($("download-error"), "");
+        try {
+          var response = await fetch(base + "download/", { method: "POST", body: data, credentials: "omit" });
+          if (!response.ok) {
+            show($("download-error"), (await response.json()).detail || "Pièce jointe indisponible.");
+            return;
+          }
+          var link = document.createElement("a");
+          link.href = URL.createObjectURL(await response.blob());
+          link.download = file.name; link.click();
+          setTimeout(function () { URL.revokeObjectURL(link.href); }, 30000);
+        } catch {
+          show($("download-error"), "Téléchargement impossible. Veuillez réessayer.");
+        } finally {
+          button.disabled = false;
+        }
+      });
+      container.append(button);
+    });
+  }
+  function renderTracking(b) {
+    $("tr-title").textContent = b.reference + " · " + b.title; $("tr-status").textContent = b.status_label;
+    var events = $("tr-events"); events.textContent = "";
+    (b.events || []).forEach(function (event) {
+      var li = document.createElement("li"); li.textContent = event.label + " · " + new Date(event.created_at).toLocaleString("fr-FR"); events.append(li);
+    });
+    $("tr-files-title").hidden = !b.files.length;
+    $("tr-files").textContent = ""; renderDownloads($("tr-files"), b.files);
+    var list = $("tr-thread"); list.textContent = b.messages.length ? "" : "Aucun échange pour le moment.";
+    b.messages.forEach(function (m) {
+      var li = document.createElement("li"), meta = document.createElement("small");
+      meta.textContent = m.from + " · " + new Date(m.created_at).toLocaleString("fr-FR"); li.append(meta, document.createTextNode(m.body));
+      renderDownloads(li, m.files);
+      list.append(li);
+    });
+    $("track").hidden = true; $("track-result").hidden = false;
+    $("track-reply").hidden = !b.can_reply; $("tr-closed").hidden = b.can_reply;
+  }
+  $("track-reset").addEventListener("click", function () {
+    credentials = null;
+    $("track").reset(); $("track-reply").reset();
+    $("track-result").hidden = true; $("track-reply").hidden = true;
+    ["tr-title", "tr-status", "tr-thread", "tr-events", "tr-files", "reply-ok", "reply-error", "download-error"].forEach(function (id) {
+      $(id).textContent = "";
+    });
+    $("reply-ok").hidden = $("reply-error").hidden = $("download-error").hidden = true;
+    $("track").hidden = false; $("t-reference").focus();
+  });
   $("track").addEventListener("submit", function (e) {
     e.preventDefault(); show($("track-error"), "");
+    if (!e.target.reportValidity()) return;
     var data = new FormData(e.target);
+    var button = e.target.querySelector('button[type="submit"]'); button.disabled = true;
     fetch(base + "track/", { method: "POST", body: data, credentials: "omit" })
       .then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); })
       .then(function (res) {
         if (!res.ok) throw new Error(res.body.detail || "Consultation impossible.");
-        var b = res.body; $("tr-title").textContent = b.reference + " · " + b.title; $("tr-status").textContent = b.status_label;
-        var list = $("tr-thread"); list.textContent = "";
-        b.messages.forEach(function (m) {
-          var li = document.createElement("li"), meta = document.createElement("small");
-          meta.textContent = m.from + " · " + new Date(m.created_at).toLocaleString("fr-FR"); li.append(meta, document.createTextNode(m.body)); list.append(li);
-        });
-        $("track-result").hidden = false;
+        credentials = { reference: res.body.reference, code: data.get("code") };
+        renderTracking(res.body); e.target.reset();
       })
-      .catch(function (err) { show($("track-error"), err.message); });
+      .catch(function (err) { show($("track-error"), err.message); })
+      .finally(function () { button.disabled = false; });
+  });
+  $("track-reply").addEventListener("submit", function (e) {
+    e.preventDefault(); show($("reply-error"), ""); show($("reply-ok"), "");
+    if (!e.target.reportValidity()) return;
+    if ($("reply-files").files.length > MAX) { show($("reply-error"), MAX + " fichiers maximum."); return; }
+    var data = ticketData(e.target);
+    var button = e.target.querySelector('button[type="submit"]'); button.disabled = $("track-reset").disabled = true;
+    fetch(base + "reply/", {method: "POST", body: data, credentials: "omit"})
+      .then(function (r) { return r.json().then(function (body) { return {ok: r.ok, body: body}; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error(res.body.detail || "Envoi impossible.");
+        renderTracking(res.body); e.target.reset(); show($("reply-ok"), "Votre réponse a été envoyée au support.");
+      })
+      .catch(function (err) { show($("reply-error"), err.message); })
+      .finally(function () { button.disabled = $("track-reset").disabled = false; });
   });
 })();
 </script>

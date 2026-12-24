@@ -1,6 +1,6 @@
 import { AlertTriangle, ArrowDownLeft, ArrowUpCircle, ArrowUpRight, CheckCircle2, Clock, ExternalLink, Lock, Mail, Paperclip, Send, SquarePlus, UserPlus } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ErrorState, PageSkeleton } from "@/components/feedback/states";
 import { Button } from "@/components/ui/button";
@@ -69,11 +69,19 @@ function AssignDialog({ t, open, onOpenChange }: { t: TicketDetail; open: boolea
   const [agent, setAgent] = useState<string>(t.assignee ? String(t.assignee.id) : "");
   const { data } = useAssignable(t.id, team, open);
   const [run, pending] = useRun(t.id);
+  const navigate = useNavigate();
+  // Sans droit d'affectation, un agent peut prendre le ticket ou le renvoyer dans la file d'une autre équipe.
+  const transfer = !t.rights.assign && team !== (t.team?.id ?? null);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} title="Affecter le ticket" description="Seuls les membres actifs de l'équipe ayant un droit sur les tickets sont proposés.">
+    <Dialog open={open} onOpenChange={onOpenChange} title="Affecter le ticket" description={t.rights.assign
+      ? "Seuls les membres actifs de l'équipe ayant un droit sur les tickets sont proposés."
+      : "Prenez ce ticket, ou transférez-le dans la file de l'équipe qui doit le traiter."}>
       <form className="space-y-4" onSubmit={(e) => {
         e.preventDefault();
-        run("assign", { team, assignee: agent ? Number(agent) : null }, "Affectation enregistrée.", () => onOpenChange(false));
+        run("assign", { team, assignee: agent ? Number(agent) : null }, transfer ? "Ticket transféré." : "Affectation enregistrée.", () => {
+          onOpenChange(false);
+          if (transfer) void navigate("/tickets/list"); // la fiche peut ne plus être visible après le transfert
+        });
       }}>
         <Field id="assign-team" label="Équipe">
           <Select id="assign-team" value={team ?? ""} onChange={(e) => { setTeam(e.target.value ? Number(e.target.value) : null); setAgent(""); }}>
@@ -82,14 +90,14 @@ function AssignDialog({ t, open, onOpenChange }: { t: TicketDetail; open: boolea
           </Select>
         </Field>
         <Field id="assign-agent" label="Agent (facultatif : sinon file de l'équipe)">
-          <Select id="assign-agent" value={agent} onChange={(e) => setAgent(e.target.value)} disabled={!team}>
+          <Select id="assign-agent" value={agent} onChange={(e) => setAgent(e.target.value)} disabled={!team || transfer}>
             <option value="">— File de l'équipe —</option>
             {(data?.agents ?? []).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
           </Select>
         </Field>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Annuler</Button>
-          <Button type="submit" disabled={pending || !team}>Affecter</Button>
+          <Button type="submit" disabled={pending || !team}>{transfer ? "Transférer" : "Affecter"}</Button>
         </div>
       </form>
     </Dialog>
@@ -273,6 +281,8 @@ export function TicketDetailPage() {
   if (isError) return <ErrorState message={error instanceof ApiError && error.status === 404 ? "Ticket introuvable." : error.message} onRetry={() => void refetch()} />;
   const sla = t.sla;
   const open = ["NEW", "QUALIFIED", "ASSIGNED", "IN_PROGRESS", "WAITING"].includes(t.status);
+  const mail = (t.metadata.email ?? {}) as { skipped_attachments?: string[]; sender_unverified?: boolean };
+  const canAssign = open && (t.rights.assign || t.rights.work);
 
   return (
     <div className="space-y-5">
@@ -288,7 +298,7 @@ export function TicketDetailPage() {
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          {open && (t.rights.assign || t.rights.work) && <Button variant="outline" size="sm" onClick={() => setAssignOpen(true)}><UserPlus />Affecter</Button>}
+          {canAssign && <Button variant="outline" size="sm" onClick={() => setAssignOpen(true)}><UserPlus />Affecter</Button>}
           {open && (t.rights.manage || t.rights.work) && <Button variant="outline" size="sm" onClick={() => setEscalateOpen(true)}><ArrowUpCircle />Escalader</Button>}
           {!t.task && (t.rights.manage || t.rights.work) && (
             <Button variant="outline" size="sm" disabled={pending}
@@ -296,6 +306,20 @@ export function TicketDetailPage() {
           )}
         </div>
       </header>
+
+      {open && t.routing?.method === "TRIAGE" && (
+        <div role="status" className="flex flex-wrap items-center gap-3 rounded-2xl bg-warning/10 p-4 text-sm">
+          <AlertTriangle className="size-4 shrink-0 text-warning" aria-hidden="true" />
+          <p className="min-w-0 flex-1"><strong className="font-semibold">Ticket à trier.</strong> {t.routing.reason} Choisissez l'équipe qui doit le traiter.</p>
+          {canAssign && <Button size="sm" onClick={() => setAssignOpen(true)}>Choisir l'équipe</Button>}
+        </div>
+      )}
+      {mail.sender_unverified && (
+        <p className="flex items-start gap-3 rounded-2xl bg-destructive/10 p-4 text-sm">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+          <span><strong className="font-semibold">Expéditeur non authentifié.</strong> Le contrôle DMARC de cet e-mail a échoué : l'adresse affichée peut être usurpée. Vérifiez l'identité avant de communiquer une information.</span>
+        </p>
+      )}
 
       <TransitionBar t={t} />
 
@@ -314,6 +338,7 @@ export function TicketDetailPage() {
                   <span className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-primary" aria-hidden="true" />
                   <span className="font-medium">{EVENT_LABELS[e.action] ?? e.action}</span>
                   {e.new && "status" in e.new && e.new.status ? <span className="text-muted-foreground"> → {String(e.new.status)}</span> : null}
+                  {typeof e.new?.reason === "string" && e.new.reason && <span className="block text-xs">{e.new.reason}</span>}
                   <span className="block text-xs text-muted-foreground">{e.actor || "Système"} · {formatDateTime(e.created_at)}{e.public ? " · visible déclarant" : ""}</span>
                 </li>
               ))}
@@ -341,10 +366,16 @@ export function TicketDetailPage() {
             <WidgetHeader title="Détails" />
             <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
               <dt className="text-muted-foreground">Équipe</dt><dd>{t.team?.name ?? "Non assignée"}</dd>
+              {t.routing && <>
+                <dt className="text-muted-foreground">Affectation</dt>
+                <dd>{t.routing.label}{t.routing.confidence != null ? ` · confiance ${t.routing.confidence} %` : ""}
+                  {t.routing.reason && <span className="block text-xs text-muted-foreground">{t.routing.reason}</span>}</dd>
+              </>}
               <dt className="text-muted-foreground">Agent</dt><dd>{t.assignee?.name ?? "—"}</dd>
               <dt className="text-muted-foreground">Projet</dt><dd>{t.project ? <Link className="hover:text-brand" to={`/projects/${t.project.id}`}>{t.project.name}</Link> : "—"}</dd>
               <dt className="text-muted-foreground">Tâche</dt><dd>{t.task ? <Link className="hover:text-brand" to={`/tasks/${t.task.id}`}>{t.task.name}</Link> : "—"}</dd>
               <dt className="text-muted-foreground">Déclarant</dt><dd className="break-all">{t.reporter_name || "—"}{t.reporter_email ? ` · ${t.reporter_email}` : ""}</dd>
+              {t.reporter_user && <><dt className="text-muted-foreground">Compte DevFlow</dt><dd>{t.reporter_user.name}</dd></>}
               <dt className="text-muted-foreground">Canal</dt><dd>{t.source_label}{t.mailbox ? ` · ${t.mailbox.address}` : ""}</dd>
               {t.created_by && <><dt className="text-muted-foreground">Saisi par</dt><dd>{t.created_by.name}</dd></>}
               <dt className="text-muted-foreground">Réf. externe</dt><dd className="break-all">{t.external_id}</dd>
@@ -371,6 +402,9 @@ export function TicketDetailPage() {
                 ))}
               </ul>
             ) : <p className="mt-2 text-sm text-muted-foreground">Aucune pièce jointe.</p>}
+            {(mail.skipped_attachments ?? []).length > 0 && (
+              <p className="mt-3 break-words text-xs text-warning">Refusées à la réception : {mail.skipped_attachments!.join(", ")}</p>
+            )}
           </Card>
           {t.emails.length > 0 && <EmailLog emails={t.emails} />}
         </div>

@@ -57,4 +57,8 @@ export function dueIn(iso: string | null): number | null {
 }
 
 export const ATTACHMENT_ACCEPT =
-  "image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/csv,application/json,application/zip,video/mp4,video/webm";
+  "image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/csv,application/json,application/zip,video/mp4,video/webm,.docx,.xlsx,.pptx";
+
+/** Saisie libre → liste : mots-clés (virgule, point-virgule ou ligne) ou adresses et domaines (espaces admis). */
+export const splitWords = (value: string) => value.split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+export const splitSenders = (value: string) => value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);

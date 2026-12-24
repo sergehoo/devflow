@@ -22,6 +22,11 @@ export interface TicketEmail {
   from: string; to: string; subject: string; reason: string; comment_id: number | null; attempt: number; created_at: string;
 }
 
+/** Origine de l'affectation (réservée à l'équipe support : ``null`` pour un simple déclarant). */
+export interface TicketRouting {
+  method: "RULE" | "AI" | "KEYWORDS" | "TRIAGE" | "DEFAULT" | "MANUAL"; label: string; reason: string; confidence: number | null;
+}
+
 export interface TicketDetail extends TicketRow {
   description: string; environment: string; app_version: string; url: string; metadata: Record<string, unknown>;
   external_id: string; reporter_email: string; reporter_external_id: string; task: { id: number; name: string } | null;
@@ -37,6 +42,8 @@ export interface TicketDetail extends TicketRow {
   events: { id: number; action: string; actor: string; origin: string; old: Record<string, unknown> | null; new: Record<string, unknown> | null; public: boolean; created_at: string }[];
   allowed_transitions: { value: string; label: string }[];
   rights: { manage: boolean; assign: boolean; work: boolean; reply: boolean };
+  routing: TicketRouting | null;
+  reporter_user: { id: number; name: string } | null;
   created_by: { id: number; name: string } | null;
   mailbox: { id: number; name: string; address: string } | null;
   email_reply: boolean;
@@ -55,21 +62,23 @@ export interface Mailbox {
   id: number; workspace: number; application: number; project: number | null; name: string; address: string; from_name: string;
   is_active: boolean; inbound: "IMAP" | "WEBHOOK"; imap_host: string; imap_port: number; imap_security: "SSL" | "STARTTLS";
   imap_username: string; imap_folder: string; has_imap_password: boolean; smtp_host: string; smtp_port: number;
-  smtp_security: "SSL" | "STARTTLS"; smtp_username: string; has_smtp_password: boolean; auto_acknowledge: boolean;
+  smtp_security: "SSL" | "STARTTLS"; smtp_username: string; has_smtp_password: boolean; auto_acknowledge: boolean; notify_status: boolean;
   default_category: string; allowed_domains: string[]; blocked_senders: string[]; max_attachment_mb: number; inbound_key: string;
   webhook_url: string; last_sync_at: string | null; last_success_at: string | null; last_error: string; last_error_at: string | null;
   consecutive_failures: number; stats: Record<string, number>; created_at: string;
-  imap_password?: string; smtp_password?: string; webhook_secret?: string;
+  auth_method: "PASSWORD" | "OAUTH2"; oauth_tenant: string; oauth_client_id: string; has_oauth_client_secret: boolean;
+  import_since: string | null; triage_team: number | null; ai_routing: boolean; ai_min_confidence: number; ai_providers: string[];
+  imap_password?: string; smtp_password?: string; oauth_client_secret?: string; webhook_secret?: string;
 }
 
 export interface MailMessage {
   id: number; direction: "IN" | "OUT"; kind: string; kind_label: string; status: string; status_label: string; from: string;
   from_name: string; to: string; subject: string; reason: string; size: number; attempt: number; created_at: string;
-  processed_at: string | null; ticket: { id: number; reference: string } | null; can_reprocess: boolean;
+  processed_at: string | null; ticket: { id: number; reference: string; team: string; routing: TicketRouting | null } | null; can_reprocess: boolean;
 }
 
 export interface TicketDashboard {
-  open: number; unassigned: number; mine: number; breached: number; due_24h: number; created_7d: number; resolved_7d: number;
+  open: number; unassigned: number; triage: number; mine: number; breached: number; due_24h: number; created_7d: number; resolved_7d: number;
   sla_compliance: number | null; avg_first_response_minutes: number | null;
   by_status: Record<string, number>; by_priority: Record<string, number>;
   by_application: { id: number; name: string; open: number }[]; at_risk: TicketRow[];
@@ -84,8 +93,8 @@ export interface ExternalApp {
 }
 
 export interface RoutingRule {
-  id: number; workspace: number; name: string; application: number | null; category: string; severity: string; team: number;
-  auto_assign: boolean; priority_override: string; position: number; is_active: boolean;
+  id: number; workspace: number; name: string; application: number | null; category: string; severity: string;
+  keywords: string[]; senders: string[]; team: number; auto_assign: boolean; priority_override: string; position: number; is_active: boolean;
 }
 
 export interface SlaPolicy {
