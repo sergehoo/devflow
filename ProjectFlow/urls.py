@@ -92,6 +92,9 @@ _MESSENGER_REDIRECT = _RedirectView.as_view(url="/chat/", query_string=False)
 
 urlpatterns = [
     path('devflo/admin/back', admin.site.urls),
+    # Gestion des adresses allauth remplacée par le profil : cette page permettait de rendre
+    # principale une adresse non vérifiée (compte sans adresse vérifiée).
+    path("accounts/email/", _RedirectView.as_view(pattern_name="profile_detail"), name="account_email"),
     path('accounts/', include('allauth.urls')),
     # Formulaire public de signalement (ticketing, sans connexion) : /support/app/<slug>/
     path("support/app/<slug:slug>/", support_public_form, name="support_public_form"),

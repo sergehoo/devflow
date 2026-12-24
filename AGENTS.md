@@ -197,6 +197,14 @@ Voir `project/tests_security.py`. Pour toute nouvelle vue exposant un objet
 par PK, ajouter un test : "user A workspace W1 ne peut pas atteindre
 l'objet de user B workspace W2 → 404 attendu".
 
+### 8. Ne jamais écrire `User.email` directement pour un compte existant
+
+Un changement d'adresse passe par `project/services/email_change.py`
+(`clean_new_email` puis `request_email_change`) : la nouvelle adresse reste en
+attente (`EmailAddress` allauth non vérifiée) et ne remplace l'ancienne qu'à
+l'ouverture du lien qui lui est envoyé. Les e-mails allauth partent par Celery
+(`AccountAdapter`, `send_account_email_task`).
+
 ---
 
 ## 🤖 Provider IA principal — DeepSeek (Phase 4 — PR17)

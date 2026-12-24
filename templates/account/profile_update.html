@@ -3,7 +3,7 @@
 
 {% block title %}Modifier mon profil — DevFlow{% endblock %}
 
-{% block auth_content %}
+{% block content %}
 <div class="max-w-6xl mx-auto space-y-6">
     <section class="rounded-[22px] border border-devborder bg-devbg2 shadow-soft p-6 lg:p-8">
         <div class="flex items-center justify-between gap-4 flex-wrap">
@@ -38,6 +38,14 @@
                     </div>
                 {% endif %}
 
+                {% if pending_email %}
+                    <div role="status" class="rounded-[14px] border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                        <strong>Confirmation en attente.</strong> Un lien a été envoyé à <strong>{{ pending_email }}</strong>.
+                        Tant que vous ne l'avez pas ouvert, {{ request.user.email }} reste votre adresse de connexion et de notification.
+                        Pour recevoir un nouveau lien, saisissez de nouveau cette adresse ci-dessous.
+                    </div>
+                {% endif %}
+
                 <div>
                     <div class="text-sm font-semibold text-devtext1 mb-4">Compte utilisateur</div>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -45,6 +53,9 @@
                             <div>
                                 <label for="{{ field.id_for_label }}" class="block text-sm font-semibold text-devtext2 mb-2">{{ field.label }}</label>
                                 {{ field }}
+                                {% if field.help_text %}
+                                    <p class="mt-2 text-xs text-devtext3">{{ field.help_text }}</p>
+                                {% endif %}
                                 {% if field.errors %}
                                     <div class="mt-2 text-sm text-red-600">{{ field.errors }}</div>
                                 {% endif %}

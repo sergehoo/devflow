@@ -23,7 +23,7 @@ export function mockApi(routes: Record<string, Handler>) {
 }
 
 export const ME = {
-  id: 1, username: "alice", email: "alice@a.test", first_name: "Alice", last_name: "", full_name: "Alice",
+  id: 1, username: "alice", email: "alice@a.test", pending_email: null, first_name: "Alice", last_name: "", full_name: "Alice",
   is_superuser: false, avatar: null, job_title: "",
   workspace: { id: 1, name: "Alpha", role: "WORKSPACE_OWNER", role_label: "Propriétaire" },
   workspaces: [{ id: 1, name: "Alpha" }], permissions: ["*"],

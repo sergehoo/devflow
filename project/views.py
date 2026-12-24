@@ -58,6 +58,7 @@ from .forms import (
 )
 from .services.budget import ProjectBudgetService
 from .services.chat import ChatService
+from .services.email_change import EmailChangeError, outcome_message, pending_email, request_email_change
 from .services.realtime import push_notification_count
 from .utils.workspaces import (
     ensure_workspace,
@@ -746,6 +747,7 @@ class ProfileDetailView(DevflowBaseMixin, WorkspaceSecurityMixin, LoginRequiredM
             "recent_tasks": recent_tasks,
             "recent_invoices": recent_invoices,
             "recent_activity": recent_activity,
+            "pending_email": pending_email(self.request.user),
         })
         return ctx
 
@@ -771,6 +773,7 @@ class ProfileUpdateView(DevflowBaseMixin, WorkspaceSecurityMixin, LoginRequiredM
         ctx = super().get_context_data(**kwargs)
         if "account_form" not in ctx:
             ctx["account_form"] = UserAccountForm(instance=self.request.user)
+        ctx["pending_email"] = pending_email(self.request.user)
         return ctx
 
     def post(self, request, *args, **kwargs):
@@ -779,7 +782,7 @@ class ProfileUpdateView(DevflowBaseMixin, WorkspaceSecurityMixin, LoginRequiredM
         # Un champ de compte absent du POST (formulaire React : profil seul) garde sa valeur :
         # sinon prénom, nom et e-mail étaient remplacés par des chaînes vides.
         data = request.POST.copy()
-        for field in UserAccountForm.Meta.fields:
+        for field in UserAccountForm.base_fields:
             if field not in data:
                 data[field] = getattr(request.user, field) or ""
         account_form = UserAccountForm(data, instance=request.user)
@@ -792,6 +795,13 @@ class ProfileUpdateView(DevflowBaseMixin, WorkspaceSecurityMixin, LoginRequiredM
         account_form.save()
         form.save()
         messages.success(self.request, "Profil mis à jour avec succès.")
+        if account_form.new_email:
+            try:
+                outcome = request_email_change(self.request, account_form.new_email)
+            except EmailChangeError as exc:
+                messages.error(self.request, str(exc))
+            else:
+                messages.info(self.request, outcome_message(outcome, account_form.new_email))
         return redirect("profile_detail")
 
     def forms_invalid(self, form, account_form):

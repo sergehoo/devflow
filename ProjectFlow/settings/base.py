@@ -684,6 +684,9 @@ ACCOUNT_EMAIL_VERIFICATION = "mandatory"
 ACCOUNT_CONFIRM_EMAIL_ON_GET = True
 ACCOUNT_EMAIL_CONFIRMATION_EXPIRE_DAYS = 3
 
+# Une nouvelle adresse remplace l'ancienne à sa confirmation (project/services/email_change.py).
+ACCOUNT_CHANGE_EMAIL = True
+
 ACCOUNT_UNIQUE_EMAIL = True
 ACCOUNT_USER_MODEL_USERNAME_FIELD = None
 

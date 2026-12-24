@@ -1007,6 +1007,26 @@ def send_member_password_reset_email_task(self, user_id, reset_url, forced, acto
 
 
 # =============================================================================
+# Compte — e-mails allauth (confirmation d'adresse, mot de passe oublié…)
+# =============================================================================
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_account_email_task(self, subject, text, html, recipient):
+    """Envoie un e-mail de compte déjà rendu par ``project.adapters.AccountAdapter``."""
+    try:
+        send_mail(
+            subject=subject,
+            message=text,
+            from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
+            recipient_list=[recipient],
+            html_message=html or None,
+        )
+    except Exception as exc:
+        logger.warning("Account email failed: %s", exc)
+        raise self.retry(exc=exc)
+    return {"ok": True}
+
+
+# =============================================================================
 # Chef de projet — notification de mise à jour de tâche (design DevFlow)
 # =============================================================================
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)

@@ -6,6 +6,8 @@ API d'authentification du frontend React (session Django + CSRF).
   POST /api/v1/auth/login/      — {login, password} via le formulaire allauth (mêmes règles)
   POST /api/v1/auth/logout/
   POST /api/v1/auth/workspace/  — {workspace_id} : change le workspace courant (membre uniquement)
+  POST /api/v1/auth/email/      — {email} : demande un changement d'adresse (ou renvoie le lien)
+  DELETE /api/v1/auth/email/    — annule la demande en attente
 
 Aucun jeton n'est remis au navigateur : la session reste dans un cookie HttpOnly.
 """
@@ -13,6 +15,7 @@ Aucun jeton n'est remis au navigateur : la session reste dans un cookie HttpOnly
 from __future__ import annotations
 
 from django.contrib.auth import logout
+from django.core.exceptions import ValidationError
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import permissions, status
@@ -20,6 +23,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from project import models as dm
+from project.services.email_change import (
+    EmailChangeError,
+    cancel_email_change,
+    clean_new_email,
+    outcome_message,
+    pending_email,
+    request_email_change,
+)
 from project.services.rbac import RBACService
 from project.utils.workspaces import get_default_workspace_for_user, get_user_workspace_ids
 
@@ -43,6 +54,7 @@ def serialize_me(user) -> dict:
         "id": user.pk,
         "username": user.get_username(),
         "email": user.email,
+        "pending_email": pending_email(user),  # nouvelle adresse en attente de confirmation
         "first_name": user.first_name,
         "last_name": user.last_name,
         "full_name": user.get_full_name() or user.get_username(),
@@ -139,3 +151,24 @@ class WorkspaceSwitchView(APIView):
             profile.save(update_fields=["workspace", "updated_at"])
         request.user.refresh_from_db()
         return Response(serialize_me(request.user))
+
+
+class EmailChangeView(APIView):
+    """Adresse e-mail du compte connecté : effective seulement après confirmation par lien."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        try:
+            email = clean_new_email(request.user, str((request.data or {}).get("email") or ""))
+            outcome = request_email_change(request._request, email)
+        except ValidationError as exc:
+            return Response({"email": exc.messages}, status=status.HTTP_400_BAD_REQUEST)
+        except EmailChangeError as exc:
+            return Response({"email": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
+        request.user.refresh_from_db()
+        return Response({"me": serialize_me(request.user), "outcome": outcome, "message": outcome_message(outcome, email)})
+
+    def delete(self, request):
+        cancel_email_change(request.user)
+        return Response({"me": serialize_me(request.user)})
