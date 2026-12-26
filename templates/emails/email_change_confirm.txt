@@ -1,0 +1,12 @@
+{% autoescape off %}Bonjour,
+
+Vous avez demandé à utiliser {{ email }} pour votre compte DevFlow.
+
+Confirmez cette adresse en ouvrant ce lien (valable {{ expire_days }} jours) :
+{{ confirm_url }}
+
+Tant que vous ne l'avez pas ouvert, votre adresse actuelle reste active.
+
+Si vous n'êtes pas à l'origine de cette demande, ignorez ce message : rien ne changera.
+
+— DevFlow{% endautoescape %}

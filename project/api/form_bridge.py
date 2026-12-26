@@ -262,8 +262,10 @@ class LegacyFormView(APIView):
                 {"id": obj.pk, "messages": texts},
                 status=status.HTTP_200_OK if updated else status.HTTP_201_CREATED,
             )
-        if form is not None and form.errors:
-            return Response(form_errors(form), status=status.HTTP_400_BAD_REQUEST)
+        # Le profil porte un second formulaire (prénom, nom, e-mail du compte).
+        errors = {k: v for f in (context.get("account_form"), form) if f is not None and f.errors for k, v in form_errors(f).items()}
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
         if redirected:
             # Redirection (PRG) = enregistrement réussi pour une vue Django. Une vue qui n'expose
             # pas ``self.object`` (mot de passe, méthodologie…) ne doit pas être présentée comme

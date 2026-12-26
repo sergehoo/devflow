@@ -1,0 +1,20 @@
+{% extends "emails/_layout.html" %}
+{% block html_title %}Confirmez votre nouvelle adresse e-mail{% endblock %}
+{% block eyebrow %}DevFlow · Compte{% endblock %}
+{% block title %}Confirmez votre nouvelle adresse e-mail{% endblock %}
+{% block content %}
+<p style="font-size:14px;line-height:22px;color:#374151;">
+  Vous avez demandé à utiliser <strong>{{ email }}</strong> pour votre compte DevFlow.
+  Tant que vous ne l'avez pas confirmée, votre adresse actuelle reste active.
+</p>
+<div style="text-align:center;margin-top:24px;">
+  <a href="{{ confirm_url }}" style="display:inline-block;padding:12px 24px;background:#FF4E00;color:#ffffff;text-decoration:none;font-weight:600;border-radius:12px;">
+    Confirmer cette adresse
+  </a>
+</div>
+<p style="margin-top:24px;font-size:12px;line-height:19px;color:#6B7280;">
+  Lien valable {{ expire_days }} jours. S'il ne s'ouvre pas, copiez-le dans votre navigateur :<br>
+  <a href="{{ confirm_url }}" style="color:#0EA5C9;word-break:break-all;">{{ confirm_url }}</a>
+</p>
+{% endblock %}
+{% block footer %}Si vous n'êtes pas à l'origine de cette demande, ignorez ce message : rien ne changera.{% endblock %}

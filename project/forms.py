@@ -396,18 +396,46 @@ class UserProfileForm(BaseStyledModelForm):
 
 
 class UserAccountForm(BaseStyledModelForm):
+    # Hors de ``Meta.fields`` : ``save()`` n'écrit jamais ``User.email``. Une nouvelle adresse
+    # passe par ``services.email_change`` et ne devient effective qu'après confirmation.
+    email = forms.EmailField(
+        label="Adresse e-mail",
+        max_length=254,
+        help_text="Une nouvelle adresse remplace l'actuelle après confirmation par le lien qui lui est envoyé.",
+        widget=forms.EmailInput(attrs={"placeholder": "Email"}),
+    )
+
     class Meta:
         model = User
         fields = [
             "first_name",
             "last_name",
-            "email",
         ]
         widgets = {
             "first_name": forms.TextInput(attrs={"placeholder": "Prénom"}),
             "last_name": forms.TextInput(attrs={"placeholder": "Nom"}),
-            "email": forms.EmailInput(attrs={"placeholder": "Email"}),
         }
+
+    field_order = ["first_name", "last_name", "email"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["email"].initial = self.instance.email
+        self.fields["email"].required = bool(self.instance.email)
+
+    def clean_email(self):
+        from project.services.email_change import clean_new_email, same_email
+
+        email = self.cleaned_data["email"]
+        if same_email(email, self.instance.email):
+            return self.instance.email
+        return clean_new_email(self.instance, email)
+
+    @property
+    def new_email(self):
+        """Adresse demandée si elle diffère de l'actuelle, sinon ``None``."""
+        email = self.cleaned_data.get("email")
+        return email if email != self.instance.email else None
 
 
 class DevFlowPasswordChangeForm(PasswordChangeForm):

@@ -82,6 +82,13 @@
         </div>
     </section>
 
+    {% if pending_email %}
+        <div role="status" class="rounded-[14px] border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            <strong>Confirmation en attente.</strong> Un lien a été envoyé à <strong>{{ pending_email }}</strong>.
+            Tant que vous ne l'avez pas ouvert, {{ request.user.email }} reste votre adresse de connexion et de notification.
+        </div>
+    {% endif %}
+
     <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <div class="xl:col-span-2 space-y-6">
             <section class="card">

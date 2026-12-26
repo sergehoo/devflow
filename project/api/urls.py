@@ -25,6 +25,7 @@ from project.api.views_timesheets import (
 )
 from project.api.views_auth import (
     CsrfView,
+    EmailChangeView,
     LoginView,
     LogoutView,
     MeView,
@@ -181,6 +182,7 @@ urlpatterns = [
     path("auth/login/", LoginView.as_view(), name="api-auth-login"),
     path("auth/logout/", LogoutView.as_view(), name="api-auth-logout"),
     path("auth/workspace/", WorkspaceSwitchView.as_view(), name="api-auth-workspace"),
+    path("auth/email/", EmailChangeView.as_view(), name="api-auth-email"),
     path("me/chat/conversations/", ChatConversationsView.as_view(), name="api-chat-conversations"),
     path("me/chat/messages/<int:pk>/reactions/", ChatReactionView.as_view(), name="api-chat-reaction"),
     path("me/chat/channels/",

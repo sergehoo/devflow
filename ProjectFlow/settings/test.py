@@ -20,6 +20,10 @@ INSTALLED_APPS = [a for a in INSTALLED_APPS if a not in {
 # Désactiver l'IA externe par défaut en tests
 AI_BACKEND = "none"
 
+# Jamais le broker réel : un ``.delay()`` non simulé y déposerait un vrai e-mail à envoyer.
+CELERY_BROKER_URL = "memory://"
+CELERY_RESULT_BACKEND = "cache+memory://"
+
 # Cache mémoire local, même si REDIS_URL / CACHE_URL est défini dans l'environnement
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "devflow-tests"}}
 # Clés de chiffrement du ticketing déterministes (jamais celles de l'environnement)

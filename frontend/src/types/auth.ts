@@ -12,6 +12,8 @@ export interface Me {
   id: number;
   username: string;
   email: string;
+  /** Nouvelle adresse en attente de confirmation ; `email` reste active d'ici là. */
+  pending_email: string | null;
   first_name: string;
   last_name: string;
   full_name: string;
